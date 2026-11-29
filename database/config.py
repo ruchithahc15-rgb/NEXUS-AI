@@ -1,4 +1,4 @@
-
+import os
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
@@ -17,7 +17,7 @@ class Settings(BaseSettings):
 settings = Settings()
 
 DB_CONFIG = {
-    "username": "postgres",
+    "username": os.getenv("NEXUS_DB_USERNAME", "postgres"),
     "password": settings.nexus_db_password,
     "host": "localhost",
     "port": 5432,

@@ -10,3 +10,7 @@
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Test coverage and local logs
+.coverage
+mcp_errors.txt
