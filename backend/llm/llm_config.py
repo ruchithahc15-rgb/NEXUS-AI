@@ -3,11 +3,12 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class LLMSettings(BaseSettings):
     # Provider priority
-    LLM_PROVIDERS: str = "openai,google,anthropic"
+    LLM_PROVIDERS: str = "google"
+    GOOGLE_API_KEY: str | None = None
 
     # Model names
     OPENAI_MODEL: str = "gpt-4.1-mini"
-    GOOGLE_MODEL: str = "gemini-2.5-flash"
+    GOOGLE_MODEL: str = "gemini-3.5-flash-lite"
     ANTHROPIC_MODEL: str = "claude-sonnet-4-5"
 
     # Generation settings

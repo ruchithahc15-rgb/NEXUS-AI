@@ -1,0 +1,133 @@
+from ast import arguments
+import json
+import re
+from typing import Any, Optional
+
+from pydantic import Field, create_model
+from langchain_core.tools import StructuredTool
+
+
+def _python_type(schema: dict):
+    schema_type = schema.get("type")
+
+    if isinstance(schema_type, list):
+        non_null = [t for t in schema_type if t != "null"]
+        schema_type = non_null[0] if non_null else "string"
+
+    type_mapping = {
+        "string": str,
+        "integer": int,
+        "number": float,
+        "boolean": bool,
+        "array": list[Any],
+        "object": dict[str, Any],
+    }
+
+    return type_mapping.get(schema_type, Any)
+
+
+def _build_args_schema(tool_name: str, input_schema: dict):
+    properties = input_schema.get("properties", {})
+    required = input_schema.get("required", [])
+
+    fields = {}
+
+    for field_name, field_schema in properties.items():
+        python_type = _python_type(field_schema)
+        description = field_schema.get("description", "")
+
+        if field_name in required:
+            fields[field_name] = (
+                python_type,
+                Field(description=description),
+            )
+        else:
+            fields[field_name] = (
+                Optional[python_type],
+                Field(default=None, description=description),
+            )
+
+    model_name = re.sub(r"\W+", "_", tool_name) + "Args"
+
+    return create_model(model_name, **fields)
+
+
+async def load_agent_tools(mcp_manager, server_names):
+    agent_tools = []
+
+    for server_name in server_names:
+        session = mcp_manager.sessions.get(server_name)
+
+        if session is None:
+            raise RuntimeError(
+                f"MCP server '{server_name}' is not connected."
+            )
+
+        response = await session.list_tools()
+
+        for mcp_tool in response.tools:
+            tool_name = f"{server_name}__{mcp_tool.name}"
+
+            args_schema = _build_args_schema(
+                tool_name,
+                mcp_tool.input_schema,
+            )
+
+            async def execute_tool(
+                _session=session,
+                _tool_name=mcp_tool.name,
+                **arguments,
+            ):
+
+
+                arguments = {
+                    key: value
+                    for key, value in arguments.items()
+                    if value is not None
+                }
+
+                for key in ("from_month", "to_month", "month"):
+                    if key in arguments and isinstance(arguments[key], str):
+                        arguments[key] = arguments[key][:7]
+
+                result = await _session.call_tool(
+                    _tool_name,
+                    arguments,
+                )
+
+
+                if getattr(result, "isError", False) or getattr(
+                    result, "is_error", False
+                ):
+                    error_details = "\n".join(
+                        getattr(item, "text", str(item))
+                        for item in getattr(result, "content", [])
+                    )
+
+                    raise RuntimeError(
+                        f"MCP tool '{_tool_name}' failed: {error_details}"
+                    )
+
+                structured = getattr(
+                    result, "structuredContent", None
+                )
+
+                if structured is not None:
+                    return json.dumps(structured, default=str)
+
+                return "\n".join(
+                    getattr(item, "text", str(item))
+                    for item in result.content
+                )
+
+            agent_tools.append(
+                StructuredTool(
+                    name=tool_name,
+                    description=mcp_tool.description
+                    or f"Tool from {server_name} MCP server.",
+                    args_schema=args_schema,
+                    coroutine=execute_tool,
+                )
+            )
+
+    return agent_tools

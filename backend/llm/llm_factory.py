@@ -23,6 +23,7 @@ def create_llm(provider: str):
             model=llm_settings.GOOGLE_MODEL,
             temperature=llm_settings.LLM_TEMPERATURE,
             max_output_tokens=llm_settings.LLM_MAX_TOKENS,
+            google_api_key=llm_settings.GOOGLE_API_KEY,
         )
 
     if provider == "anthropic":
