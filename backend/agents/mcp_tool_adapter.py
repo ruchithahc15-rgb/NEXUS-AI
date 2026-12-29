@@ -108,17 +108,23 @@ async def load_agent_tools(mcp_manager, server_names):
                         f"MCP tool '{_tool_name}' failed: {error_details}"
                     )
 
-                structured = getattr(
-                    result, "structuredContent", None
-                )
+                # MCP SDK versions use both spellings. Prefer the Python SDK
+                # field, but keep compatibility with JSON-shaped responses.
+                structured = getattr(result, "structured_content", None)
+                if structured is None:
+                    structured = getattr(result, "structuredContent", None)
 
                 if structured is not None:
                     return json.dumps(structured, default=str)
 
-                return "\n".join(
+                text_content = "\n".join(
                     getattr(item, "text", str(item))
                     for item in result.content
                 )
+                # A valid MCP result may contain no content blocks. Return an
+                # explicit, non-error value so the agent can distinguish it
+                # from an exception raised above.
+                return text_content if text_content else "(empty result)"
 
             agent_tools.append(
                 StructuredTool(

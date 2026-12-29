@@ -4,6 +4,9 @@ from backend.agents.business_intelligence_agent import (
     run_business_intelligence_agent,
 )
 
+@pytest.mark.skip(
+    reason="requires live PostgreSQL/Stripe MCP and LLM services; run as an explicit integration test"
+)
 @pytest.mark.anyio
 @pytest.mark.parametrize("question", [
     "What was our total revenue in September 2026?",

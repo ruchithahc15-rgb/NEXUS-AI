@@ -331,8 +331,11 @@ class MCPClientManager:
         )
 
         server_params = StdioServerParameters(
-            command="wsl",
+            command="wsl.exe",
             args=[
+                "-d",
+                "Ubuntu",
+                "--",
                 "docker",
                 "run",
                 "-i",
