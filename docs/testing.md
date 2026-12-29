@@ -92,6 +92,11 @@ responses. Run all API tests with:
 .\.venv\Scripts\python.exe -m pytest backend/tests -v
 ```
 
+`backend/test_observability.py` covers secret redaction, structured JSON event
+shape, metrics aggregation, conservative response-quality signals and input
+hardening. The health tests cover the FastAPI health surface; the
+`/health/observability` endpoint returns only aggregate local metrics.
+
 ## 7. Full backend suite
 
 From the repository root, run:
@@ -110,3 +115,11 @@ The five skipped tests are the Business Intelligence live-integration tests in
 `backend/agents/test_business_intelligence_agent.py`. They require live
 PostgreSQL and Stripe MCP services plus a live LLM provider, so they are not
 part of the ordinary offline/backend verification run.
+
+## Observability evaluation boundaries
+
+Observability tests use mocks and local counters. Token counts are recorded only
+when a provider response supplies usage metadata; no cost is inferred when it
+does not. Quality evaluation checks response completeness and uncertainty
+markers, not factual correctness. Live service health is never inferred from a
+mocked test or an empty counter.

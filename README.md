@@ -130,3 +130,22 @@ The latest verified project result is **124 passed, 5 skipped**. The five skippe
 - MCP sessions are disconnected in agent `finally` blocks, including partial connection failures.
 - Use read-only MCP tools. The agents distinguish empty data, unavailable data, malformed responses and tool failures rather than presenting an error as factual absence.
 - Limit customer and payment evidence to what is necessary for the investigation.
+
+## Observability and operations
+
+Level 7 observability is dependency-free and configurable with
+`NEXUS_OBSERVABILITY_ENABLED` (`true` by default). Agent, orchestrator, LLM and
+MCP events are emitted as structured JSON through the
+`nexus_ai.observability` logger. Events contain trace IDs, component names,
+latencies, statuses and sanitized error categories; prompts, customer records,
+API keys and tokens are not logged.
+
+In-process counters track execution count, success/failure/timeout totals,
+latency, and LLM token metadata when a provider returns it. The redacted
+operational snapshot is available at `GET /health/observability`. A degraded
+status indicates recorded failures; it does not claim unavailable external
+services are healthy.
+
+Response-quality evaluation is a conservative offline signal that marks empty,
+short, incomplete or uncertainty-containing responses. It is not a factual
+truth detector and does not replace evidence verification.

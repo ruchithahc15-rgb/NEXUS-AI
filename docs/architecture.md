@@ -219,3 +219,23 @@ messages, issue refunds, modify payments or update support tickets.
   investigation.
 - MCP sessions are closed in `finally` blocks, including partial connection
   failures.
+
+## 10. Production observability
+
+`backend/observability.py` is the shared Level 7 observability boundary. It
+provides structured JSON events, trace IDs, a thread-safe in-process metrics
+registry, redaction, response-quality signals and a health snapshot.
+Observability is enabled by default and can be disabled with
+`NEXUS_OBSERVABILITY_ENABLED=false`.
+
+Instrumentation covers agent execution, orchestrator routing and collaboration,
+MCP tool success/failure/timeout, LLM fallback outcomes and available token
+metadata. Events record component names, timing, status and sanitized error
+categories only. Prompts, tool payloads, customer data, tokens and credentials
+are excluded.
+
+`GET /health/observability` exposes only aggregate local counters and a
+healthy/degraded summary. It cannot prove external GitHub, Jira, Slack,
+database or provider availability. Troubleshooting should correlate a
+structured event's `trace_id` with component events, then inspect status,
+failure category and latency counters.

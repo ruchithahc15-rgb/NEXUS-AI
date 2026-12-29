@@ -4,6 +4,7 @@ from sqlalchemy import text
 from database.config import engine
 from backend.routers.business import router as business_router
 from backend.routers.customers import router as customers_router
+from backend.observability import health_snapshot
 
 
 app = FastAPI(
@@ -33,6 +34,12 @@ def health_check():
         "status": "healthy",
         "service": "NEXUS AI Backend"
     }
+
+
+@app.get("/health/observability")
+def observability_health():
+    """Return redacted in-process execution metrics and service health."""
+    return health_snapshot()
 
 
 @app.get("/api/v1/database/health")

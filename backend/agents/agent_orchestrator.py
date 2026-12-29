@@ -14,6 +14,7 @@ from backend.agents.agent_intelligence import (
     verify_evidence,
 )
 from backend.agents.agent_execution import AgentExecutionTimeoutError
+from backend.observability import emit, evaluate_response_quality, fingerprint, new_trace_id
 from backend.agents.business_intelligence_agent import run_business_intelligence_agent
 from backend.agents.customer_operations_agent import run_customer_operations_agent
 from backend.agents.devops_agent import run_devops_agent
@@ -65,6 +66,8 @@ class AgentRunResult:
     evidence_verified: bool = False
     uncertainty: tuple[str, ...] = ()
     collaborating_agents: tuple[AgentName, ...] = ()
+    quality_score: float = 0.0
+    quality_flags: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -111,6 +114,8 @@ def validate_question(question: object) -> str | None:
         return "Please provide a question for one of the NEXUS-AI agents."
     if len(question) > MAX_QUESTION_LENGTH:
         return f"Question exceeds the {MAX_QUESTION_LENGTH}-character limit."
+    if any(ord(character) < 32 and character not in "\t\n\r" for character in question):
+        return "Question contains unsupported control characters."
     return None
 
 
@@ -165,6 +170,8 @@ async def _execute_agent(
     matched_terms: tuple[str, ...],
     source_references: tuple[str, ...],
 ) -> AgentRunResult:
+    trace_id = new_trace_id()
+    emit("orchestrator.agent.started", trace_id=trace_id, agent=agent, question_id=fingerprint(question))
     try:
         response = await _RUNNERS[agent](question)
     except AgentExecutionTimeoutError as error:
@@ -179,6 +186,8 @@ async def _execute_agent(
             error_category=_safe_error_category(error),
             source_references=source_references,
             uncertainty=("The agent exceeded its bounded execution deadline.",),
+            quality_score=0.0,
+            quality_flags=("non_completed_execution",),
         )
     except asyncio.CancelledError:
         raise
@@ -194,9 +203,13 @@ async def _execute_agent(
             error_category=_safe_error_category(error),
             source_references=source_references,
             uncertainty=("The agent did not return complete evidence.",),
+            quality_score=0.0,
+            quality_flags=("non_completed_execution",),
         )
 
     verification = verify_evidence("completed", str(response))
+    quality = evaluate_response_quality(str(response))
+    emit("orchestrator.agent.completed", trace_id=trace_id, agent=agent, quality_score=quality["score"])
     return AgentRunResult(
         status="completed",
         agent=agent,
@@ -205,6 +218,8 @@ async def _execute_agent(
         source_references=source_references,
         evidence_verified=verification.verified,
         uncertainty=verification.uncertainty,
+        quality_score=quality["score"],
+        quality_flags=quality["flags"],
     )
 
 
@@ -235,6 +250,15 @@ async def run_agent_orchestrator(
 
     prior_agent = memory.last_agent if memory else None
     analysis = analyze_intent(question, prior_agent=prior_agent)
+    trace_id = new_trace_id()
+    emit(
+        "orchestrator.routing",
+        trace_id=trace_id,
+        question_id=fingerprint(question),
+        agents=analysis.agents,
+        complexity=analysis.complexity,
+        confidence=analysis.confidence,
+    )
     if not analysis.agents:
         matched_terms = tuple(
             term
@@ -287,6 +311,16 @@ async def run_agent_orchestrator(
             evidence_verified=not failures and all(result.evidence_verified for result in results),
             uncertainty=uncertainties,
             collaborating_agents=analysis.agents,
+            quality_score=min((item.quality_score for item in results), default=0.0),
+            quality_flags=tuple(flag for item in results for flag in item.quality_flags),
+        )
+
+        emit(
+            "orchestrator.collaboration",
+            trace_id=trace_id,
+            agents=analysis.agents,
+            status=result.status,
+            successful_agents=sum(item.status == "completed" for item in results),
         )
 
     if memory is not None:

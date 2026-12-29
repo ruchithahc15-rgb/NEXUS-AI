@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from backend.observability import emit, metrics, new_trace_id
 
 
 DEFAULT_AGENT_TIMEOUT_SECONDS = 300.0
@@ -88,6 +91,11 @@ async def run_agent_graph(
     timeout = get_agent_execution_timeout_seconds()
     deadline = asyncio.get_running_loop().time() + timeout
     manager = None
+    trace_id = new_trace_id()
+    started = time.perf_counter()
+    completed = False
+    timed_out = False
+    emit("agent.started", trace_id=trace_id, agent=agent_name)
 
     try:
         try:
@@ -106,8 +114,11 @@ async def run_agent_graph(
             )
 
         try:
-            return await asyncio.wait_for(graph.ainvoke(state), timeout=remaining)
+            result = await asyncio.wait_for(graph.ainvoke(state), timeout=remaining)
+            completed = True
+            return result
         except asyncio.TimeoutError as error:
+            timed_out = True
             raise AgentExecutionTimeoutError(
                 f"{agent_name} agent timed out during execution "
                 f"after {timeout:g} seconds."
@@ -115,3 +126,17 @@ async def run_agent_graph(
     finally:
         if manager is not None:
             await disconnect_manager_safely(manager)
+        latency_ms = (time.perf_counter() - started) * 1000
+        metrics.record(
+            f"agent.{agent_name.casefold().replace(' ', '_')}",
+            latency_ms,
+            success=completed,
+            timeout=timed_out,
+        )
+        emit(
+            "agent.completed" if completed else "agent.failed",
+            trace_id=trace_id,
+            agent=agent_name,
+            latency_ms=round(latency_ms, 2),
+            timeout=timed_out,
+        )

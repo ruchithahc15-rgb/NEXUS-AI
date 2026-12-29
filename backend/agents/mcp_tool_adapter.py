@@ -2,12 +2,14 @@ import asyncio
 from ast import arguments
 import json
 import re
+import time
 from typing import Any, Optional
 
 from pydantic import Field, create_model
 from langchain_core.tools import StructuredTool
 
 from backend.agents.agent_execution import get_mcp_tool_timeout_seconds
+from backend.observability import emit, metrics, new_trace_id
 
 
 def filter_read_only_tools(tools: list[Any], approved_names: set[str] | frozenset[str]) -> list[Any]:
@@ -108,15 +110,45 @@ async def load_agent_tools(mcp_manager, server_names):
                         arguments[key] = arguments[key][:7]
 
                 timeout = get_mcp_tool_timeout_seconds()
+                trace_id = new_trace_id()
+                started = time.perf_counter()
                 try:
                     result = await asyncio.wait_for(
                         _session.call_tool(_tool_name, arguments),
                         timeout=timeout,
                     )
                 except asyncio.TimeoutError as error:
+                    metrics.record(
+                        f"mcp.{server_name}.{_tool_name}",
+                        (time.perf_counter() - started) * 1000,
+                        success=False,
+                        timeout=True,
+                    )
+                    emit("mcp.timeout", trace_id=trace_id, server=server_name, tool=_tool_name)
                     raise TimeoutError(
                         f"MCP tool '{_tool_name}' timed out after {timeout:g} seconds."
                     ) from error
+                except Exception as error:
+                    metrics.record(
+                        f"mcp.{server_name}.{_tool_name}",
+                        (time.perf_counter() - started) * 1000,
+                        success=False,
+                    )
+                    emit(
+                        "mcp.failed",
+                        trace_id=trace_id,
+                        server=server_name,
+                        tool=_tool_name,
+                        error=type(error).__name__,
+                    )
+                    raise
+
+                metrics.record(
+                    f"mcp.{server_name}.{_tool_name}",
+                    (time.perf_counter() - started) * 1000,
+                    success=True,
+                )
+                emit("mcp.completed", trace_id=trace_id, server=server_name, tool=_tool_name)
 
 
                 if getattr(result, "isError", False) or getattr(

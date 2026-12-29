@@ -1,6 +1,7 @@
 
 import logging
 import re
+import time
 from typing import Any
 
 import openai
@@ -10,6 +11,7 @@ from langchain_google_genai.chat_models import GoogleGenerativeAIError
 
 from backend.llm.llm_config import llm_settings
 from backend.llm.llm_factory import LLMConfigurationError, create_llm
+from backend.observability import emit, metrics, new_trace_id, record_llm_usage
 
 
 logger = logging.getLogger(__name__)
@@ -135,6 +137,8 @@ def invoke_with_fallback(
 
     failures: list[tuple[str, Exception]] = []
     for provider, model_id in _configured_attempts():
+        started = time.perf_counter()
+        trace_id = new_trace_id()
         try:
             model = create_llm(provider, model=model_id)
 
@@ -148,6 +152,11 @@ def invoke_with_fallback(
                 provider,
                 f" ({model_id})" if model_id else "",
             )
+            metrics.record(
+                f"llm.{provider}", (time.perf_counter() - started) * 1000, success=True
+            )
+            record_llm_usage(provider, response)
+            emit("llm.completed", trace_id=trace_id, provider=provider, model=model_id or "default")
             return response
 
         except Exception as error:
@@ -156,6 +165,11 @@ def invoke_with_fallback(
 
             failure_label = f"{provider} ({model_id})" if model_id else provider
             failures.append((failure_label, error))
+            metrics.record(
+                f"llm.{provider}", (time.perf_counter() - started) * 1000, success=False,
+                timeout="timeout" in type(error).__name__.casefold(),
+            )
+            emit("llm.failed", trace_id=trace_id, provider=provider, model=model_id or "default", error=type(error).__name__)
 
             logger.warning(
                 "Provider %s%s failed with %s: %s. Trying next configured model/provider.",
@@ -177,6 +191,8 @@ async def ainvoke_with_fallback(
 
     failures: list[tuple[str, Exception]] = []
     for provider, model_id in _configured_attempts():
+        started = time.perf_counter()
+        trace_id = new_trace_id()
         try:
             model = create_llm(provider, model=model_id)
 
@@ -190,6 +206,11 @@ async def ainvoke_with_fallback(
                 provider,
                 f" ({model_id})" if model_id else "",
             )
+            metrics.record(
+                f"llm.{provider}", (time.perf_counter() - started) * 1000, success=True
+            )
+            record_llm_usage(provider, response)
+            emit("llm.completed", trace_id=trace_id, provider=provider, model=model_id or "default")
             return response
 
         except Exception as error:
@@ -198,6 +219,11 @@ async def ainvoke_with_fallback(
 
             failure_label = f"{provider} ({model_id})" if model_id else provider
             failures.append((failure_label, error))
+            metrics.record(
+                f"llm.{provider}", (time.perf_counter() - started) * 1000, success=False,
+                timeout="timeout" in type(error).__name__.casefold(),
+            )
+            emit("llm.failed", trace_id=trace_id, provider=provider, model=model_id or "default", error=type(error).__name__)
 
             logger.warning(
                 "Provider %s%s failed with %s: %s. Trying next configured model/provider.",
