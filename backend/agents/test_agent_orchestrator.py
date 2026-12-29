@@ -5,11 +5,13 @@ import pytest
 
 from backend.agents.agent_execution import AgentExecutionTimeoutError
 from backend.agents.agent_orchestrator import (
+    ConversationMemory,
     MAX_QUESTION_LENGTH,
     route_agent_request,
     run_agent_orchestrator,
     validate_question,
 )
+from backend.agents.agent_intelligence import analyze_intent, retrieve_sources, verify_evidence
 
 
 @pytest.mark.parametrize(
@@ -155,3 +157,85 @@ def test_orchestrator_cancellation_propagates():
                 await task
 
     asyncio.run(run())
+
+
+def test_advanced_intent_recognizes_collaboration_request():
+    analysis = analyze_intent(
+        "Correlate the failed GitHub deployment with Jira incidents and customer payment complaints."
+    )
+    assert analysis.complexity == "multi"
+    assert set(analysis.agents) == {"devops", "customer_operations"}
+    assert analysis.confidence > 0
+
+
+def test_conversation_memory_routes_a_follow_up_to_the_previous_agent():
+    memory = ConversationMemory(max_turns=2)
+    memory.add(
+        "Why did revenue decrease?",
+        type("Result", (), {"agent": "business_intelligence", "message": "evidence"})(),
+    )
+    analysis = analyze_intent("What about the previous period?", memory.last_agent)
+    assert analysis.agents == ("business_intelligence",)
+    assert analysis.matched_terms[0][1] == ("conversation context",)
+
+
+def test_rag_retrieval_returns_implementation_source_references():
+    sources = retrieve_sources(
+        "Investigate GitHub deployment failures with Jira and Slack",
+        ("devops",),
+    )
+    assert sources
+    assert {source.source_id for source in sources} >= {
+        "github.actions", "jira.search", "slack.context"
+    }
+    assert all(source.location for source in sources)
+
+
+def test_evidence_verification_marks_empty_and_incomplete_results_uncertain():
+    verified = verify_evidence("completed", "Workflow discovery returned a valid empty result.")
+    incomplete = verify_evidence("failed", "No complete result is available.")
+    assert verified.verified is True
+    assert verified.uncertainty
+    assert incomplete.verified is False
+    assert incomplete.uncertainty
+
+
+def test_multi_agent_orchestration_preserves_partial_failure_and_sources():
+    devops = AsyncMock(return_value="GitHub evidence")
+    customer = AsyncMock(side_effect=RuntimeError("MCP unavailable"))
+
+    async def run():
+        with patch.dict(
+            "backend.agents.agent_orchestrator._RUNNERS",
+            {"devops": devops, "customer_operations": customer},
+            clear=False,
+        ):
+            return await run_agent_orchestrator(
+                "Correlate the failed GitHub deployment and customer payment complaints."
+            )
+
+    result = asyncio.run(run())
+    assert result.status == "partial"
+    assert result.collaborating_agents == ("devops", "customer_operations")
+    assert "GitHub evidence" in result.message
+    assert "No unsupported findings" in result.message
+    assert result.source_references
+    assert result.error_category == "partial_agent_failure"
+
+
+def test_memory_is_updated_with_structured_orchestration_result():
+    memory = ConversationMemory(max_turns=1)
+    runner = AsyncMock(return_value="Grounded revenue evidence")
+
+    async def run():
+        with patch.dict(
+            "backend.agents.agent_orchestrator._RUNNERS",
+            {"business_intelligence": runner},
+            clear=False,
+        ):
+            return await run_agent_orchestrator("Why did revenue decrease?", memory)
+
+    result = asyncio.run(run())
+    assert result.evidence_verified is True
+    assert memory.last_agent == "business_intelligence"
+    assert memory.context()[0]["summary"] == "Grounded revenue evidence"

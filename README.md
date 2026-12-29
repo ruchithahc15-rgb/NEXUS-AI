@@ -17,6 +17,12 @@ routes by explicit operational intent, delegates to one existing agent runner,
 and returns a structured status: `completed`, `failed`, `timed_out`, `invalid`
 or `needs_clarification`.
 
+Level 6 intelligence adds conservative multi-domain intent analysis, optional
+multi-agent collaboration, caller-owned conversation memory, implementation
+source references, evidence verification and uncertainty metadata. Retrieval is
+dependency-free and reference-based; it does not invent facts or replace live
+MCP evidence.
+
 ## Technology stack
 
 - Python, FastAPI and SQLAlchemy

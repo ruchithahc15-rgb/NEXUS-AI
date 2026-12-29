@@ -61,6 +61,25 @@ message and a sanitized error category. Unsupported or equally matched intent
 returns `needs_clarification` without creating an MCP session. Each request
 keeps local state, so concurrent requests do not share managers or evidence.
 
+`backend/agents/agent_intelligence.py` provides Level 6 intent analysis. It
+recognizes weighted domain terms, distinguishes single, multi-agent,
+ambiguous and unsupported requests, and returns stable collaboration order.
+Questions that explicitly correlate domains run the selected existing agents
+concurrently. A failed collaborator is preserved as a partial result rather
+than converted into unsupported findings.
+
+Conversation memory is explicit and caller-owned through `ConversationMemory`;
+there is no global cross-user state. It retains a bounded number of question,
+agent and summary turns and can resolve a follow-up using the previous agent.
+
+The Level 6 retrieval helper provides implementation source references for the
+relevant MCP integration. This is a lightweight RAG-style catalog, not a
+claim-producing knowledge base: live agent evidence remains authoritative.
+Before a result is returned, evidence verification marks incomplete, empty,
+malformed or unavailable evidence with uncertainty metadata. Structured
+`AgentRunResult` fields preserve status, collaborating agents, source
+references, verification state and uncertainty.
+
 ## 3. LangGraph workflow and orchestration
 
 The agents use a typed message state with LangGraph's `add_messages` reducer.

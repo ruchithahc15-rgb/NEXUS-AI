@@ -7,14 +7,21 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Awaitable, Callable, Literal
 
+from backend.agents.agent_intelligence import (
+    AgentName,
+    analyze_intent,
+    retrieve_sources,
+    verify_evidence,
+)
 from backend.agents.agent_execution import AgentExecutionTimeoutError
 from backend.agents.business_intelligence_agent import run_business_intelligence_agent
 from backend.agents.customer_operations_agent import run_customer_operations_agent
 from backend.agents.devops_agent import run_devops_agent
 
 
-AgentName = Literal["business_intelligence", "devops", "customer_operations"]
-Status = Literal["completed", "failed", "timed_out", "invalid", "needs_clarification"]
+Status = Literal[
+    "completed", "partial", "failed", "timed_out", "invalid", "needs_clarification"
+]
 
 MAX_QUESTION_LENGTH = 4000
 
@@ -54,9 +61,43 @@ class AgentRunResult:
     message: str
     matched_terms: tuple[str, ...] = ()
     error_category: str | None = None
+    source_references: tuple[str, ...] = ()
+    evidence_verified: bool = False
+    uncertainty: tuple[str, ...] = ()
+    collaborating_agents: tuple[AgentName, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+@dataclass
+class ConversationMemory:
+    """Caller-owned bounded conversation state; no global cross-request memory."""
+
+    max_turns: int = 10
+    turns: list[tuple[str, AgentName | None, str]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_turns < 1:
+            self.max_turns = 1
+        if self.turns is None:
+            self.turns = []
+
+    @property
+    def last_agent(self) -> AgentName | None:
+        return self.turns[-1][1] if self.turns else None
+
+    def add(self, question: str, result: AgentRunResult) -> None:
+        assert self.turns is not None
+        self.turns.append((question, result.agent, result.message[:2000]))
+        del self.turns[:-self.max_turns]
+
+    def context(self) -> tuple[dict[str, str | None], ...]:
+        assert self.turns is not None
+        return tuple(
+            {"question": question, "agent": agent, "summary": summary}
+            for question, agent, summary in self.turns
+        )
 
 
 def _normalize_question(question: str) -> str:
@@ -118,8 +159,71 @@ def _safe_error_category(error: Exception) -> str:
     return "agent_execution_error"
 
 
-async def run_agent_orchestrator(question: str) -> AgentRunResult:
-    """Validate, route and execute exactly one existing agent runner."""
+async def _execute_agent(
+    agent: AgentName,
+    question: str,
+    matched_terms: tuple[str, ...],
+    source_references: tuple[str, ...],
+) -> AgentRunResult:
+    try:
+        response = await _RUNNERS[agent](question)
+    except AgentExecutionTimeoutError as error:
+        return AgentRunResult(
+            status="timed_out",
+            agent=agent,
+            message=(
+                f"{agent.replace('_', ' ').title()} investigation timed out. "
+                "No complete result is available."
+            ),
+            matched_terms=matched_terms,
+            error_category=_safe_error_category(error),
+            source_references=source_references,
+            uncertainty=("The agent exceeded its bounded execution deadline.",),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        return AgentRunResult(
+            status="failed",
+            agent=agent,
+            message=(
+                f"{agent.replace('_', ' ').title()} investigation failed. "
+                "No unsupported findings are available."
+            ),
+            matched_terms=matched_terms,
+            error_category=_safe_error_category(error),
+            source_references=source_references,
+            uncertainty=("The agent did not return complete evidence.",),
+        )
+
+    verification = verify_evidence("completed", str(response))
+    return AgentRunResult(
+        status="completed",
+        agent=agent,
+        message=str(response),
+        matched_terms=matched_terms,
+        source_references=source_references,
+        evidence_verified=verification.verified,
+        uncertainty=verification.uncertainty,
+    )
+
+
+def _combined_message(results: tuple[AgentRunResult, ...]) -> str:
+    sections = ["Multi-agent evidence synthesis (preserve each source separately):"]
+    for result in results:
+        label = result.agent.replace("_", " ").title() if result.agent else "Agent"
+        sections.append(
+            f"\n[{label} | status={result.status} | verified={result.evidence_verified}]\n"
+            f"{result.message}"
+        )
+    return "\n".join(sections)
+
+
+async def run_agent_orchestrator(
+    question: str,
+    memory: ConversationMemory | None = None,
+) -> AgentRunResult:
+    """Validate, intelligently route and execute one or more existing runners."""
     validation_error = validate_question(question)
     if validation_error:
         return AgentRunResult(
@@ -129,47 +233,62 @@ async def run_agent_orchestrator(question: str) -> AgentRunResult:
             error_category="invalid_input",
         )
 
-    decision = route_agent_request(question)
-    if decision.agent is None:
-        status: Status = "needs_clarification"
+    prior_agent = memory.last_agent if memory else None
+    analysis = analyze_intent(question, prior_agent=prior_agent)
+    if not analysis.agents:
+        matched_terms = tuple(
+            term
+            for _, terms in analysis.matched_terms
+            for term in terms
+        )
         return AgentRunResult(
-            status=status,
+            status="needs_clarification",
             agent=None,
-            message=decision.reason,
-            matched_terms=decision.matched_terms,
+            message=analysis.reason,
+            matched_terms=matched_terms,
             error_category="ambiguous_or_unsupported_intent",
         )
 
-    try:
-        response = await _RUNNERS[decision.agent](question)
-    except AgentExecutionTimeoutError as error:
-        return AgentRunResult(
-            status="timed_out",
-            agent=decision.agent,
-            message=(
-                f"{decision.agent.replace('_', ' ').title()} investigation timed out. "
-                "No complete result is available."
-            ),
-            matched_terms=decision.matched_terms,
-            error_category=_safe_error_category(error),
+    sources = retrieve_sources(question, analysis.agents)
+    source_references = tuple(f"{source.source_id} ({source.location})" for source in sources)
+    matched_by_agent = dict(analysis.matched_terms)
+
+    if len(analysis.agents) == 1:
+        agent = analysis.agents[0]
+        result = await _execute_agent(
+            agent, question, matched_by_agent.get(agent, ()), source_references
         )
-    except asyncio.CancelledError:
-        raise
-    except Exception as error:
-        return AgentRunResult(
-            status="failed",
-            agent=decision.agent,
-            message=(
-                f"{decision.agent.replace('_', ' ').title()} investigation failed. "
-                "See the reported error category; no unsupported findings are available."
+    else:
+        outcomes = await asyncio.gather(
+            *(
+                _execute_agent(
+                    agent, question, matched_by_agent.get(agent, ()), source_references
+                )
+                for agent in analysis.agents
             ),
-            matched_terms=decision.matched_terms,
-            error_category=_safe_error_category(error),
+            return_exceptions=False,
+        )
+        results = tuple(outcomes)
+        failures = tuple(result for result in results if result.status != "completed")
+        uncertainties = tuple(
+            message
+            for result in results
+            for message in result.uncertainty
+        )
+        result = AgentRunResult(
+            status="partial" if failures else "completed",
+            agent=None,
+            message=_combined_message(results),
+            matched_terms=tuple(
+                term for terms in matched_by_agent.values() for term in terms
+            ),
+            error_category="partial_agent_failure" if failures else None,
+            source_references=source_references,
+            evidence_verified=not failures and all(result.evidence_verified for result in results),
+            uncertainty=uncertainties,
+            collaborating_agents=analysis.agents,
         )
 
-    return AgentRunResult(
-        status="completed",
-        agent=decision.agent,
-        message=str(response),
-        matched_terms=decision.matched_terms,
-    )
+    if memory is not None:
+        memory.add(question, result)
+    return result
