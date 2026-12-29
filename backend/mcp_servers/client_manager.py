@@ -3,6 +3,7 @@ import base64
 import hashlib
 import os
 import secrets
+import shutil
 import sys
 import webbrowser
 import subprocess
@@ -53,13 +54,7 @@ class MCPClientManager:
         self._stripe_oauth_provider = None
         
     @staticmethod
-    def _read_project_env(project_root, key):
-        """Read a value from the process environment or the project's .env."""
-        value = os.getenv(key)
-        if value:
-            return value
-
-        env_file = project_root / ".env"
+    def _read_env_file(env_file, key):
         if not env_file.is_file():
             return None
 
@@ -71,6 +66,14 @@ class MCPClientManager:
             if name.strip() == key:
                 return raw_value.strip().strip('"').strip("'")
         return None
+
+    @classmethod
+    def _read_project_env(cls, project_root, key):
+        """Read a value from the process environment or the project's .env."""
+        value = os.getenv(key)
+        if value:
+            return value
+        return cls._read_env_file(project_root / ".env", key)
 
     async def connect_postgres(self):
         """Connect to the PostgreSQL MCP server."""
@@ -326,29 +329,101 @@ class MCPClientManager:
                 f"GitHub environment file not found: {env_file}"
             )
 
-        env_file_wsl = (
-            "/mnt/c/Users/ruchi/OneDrive/Desktop/NEXUS-AI/.env.github"
-        )
+        env_file_wsl = "/mnt/c/Users/ruchi/OneDrive/Desktop/NEXUS-AI/.env.github"
+
+        native_docker = shutil.which("docker.exe") or shutil.which("docker")
+        if native_docker:
+            docker_command = native_docker
+            docker_env_file = str(env_file)
+            docker_prefix: list[str] = []
+        else:
+            docker_command = "wsl.exe"
+            docker_env_file = env_file_wsl
+            docker_prefix = ["-d", "Ubuntu", "--", "docker"]
+
+        # Validate the selected Docker bridge before opening the MCP stdio
+        # stream. WSL can return Windows diagnostics as UTF-16LE on stdout;
+        # that output is not MCP JSON-RPC.
+        try:
+            preflight = subprocess.run(
+                [docker_command, *docker_prefix, "version"],
+                cwd=str(project_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(
+                "GitHub MCP Docker preflight could not start WSL. "
+                "Restore Ubuntu WSL/Docker availability and retry."
+            ) from error
+
+        if preflight.returncode != 0:
+            diagnostic = preflight.stdout + preflight.stderr
+            diagnostic_text = diagnostic.decode("utf-8", errors="replace")
+            if "\x00" in diagnostic_text and len(diagnostic) % 2 == 0:
+                diagnostic_text = diagnostic.decode("utf-16le", errors="replace")
+            diagnostic_text = diagnostic_text.lower()
+            if "logon session" in diagnostic_text:
+                reason = "the WSL logon session is unavailable"
+            elif "docker" in diagnostic_text:
+                reason = "Docker is unavailable inside Ubuntu WSL"
+            else:
+                reason = "the WSL/Docker preflight failed"
+            raise RuntimeError(
+                f"GitHub MCP Docker preflight failed: {reason}. "
+                "Restore Ubuntu WSL/Docker availability and retry."
+            )
+
+        token = self._read_env_file(env_file, "GITHUB_PERSONAL_ACCESS_TOKEN")
+        if not token:
+            raise RuntimeError(
+                "GitHub MCP authentication preflight failed: "
+                "GITHUB_PERSONAL_ACCESS_TOKEN is missing from .env.github."
+            )
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(
+                    "https://api.github.com/user",
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "Authorization": f"Bearer {token}",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                )
+        except httpx.HTTPError as error:
+            raise RuntimeError(
+                "GitHub MCP authentication preflight could not reach GitHub."
+            ) from error
+
+        if response.status_code == 401:
+            raise RuntimeError(
+                "GitHub MCP authentication preflight failed: GitHub rejected "
+                "the configured token (HTTP 401 Bad credentials)."
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                "GitHub MCP authentication preflight failed with HTTP "
+                f"{response.status_code}."
+            )
 
         server_params = StdioServerParameters(
-            command="wsl.exe",
+            command=docker_command,
             args=[
-                "-d",
-                "Ubuntu",
-                "--",
-                "docker",
+                *docker_prefix,
                 "run",
                 "-i",
                 "--rm",
                 "--env-file",
-                env_file_wsl,
+                docker_env_file,
                 "ghcr.io/github/github-mcp-server:latest",
             ],
             cwd=str(project_root),
         )
 
         read, write = await self.exit_stack.enter_async_context(
-            stdio_client(server_params)
+            stdio_client(server_params, errlog=sys.stderr)
         )
 
         session = await self.exit_stack.enter_async_context(

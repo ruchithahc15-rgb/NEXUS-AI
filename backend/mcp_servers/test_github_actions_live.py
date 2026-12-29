@@ -46,6 +46,8 @@ def _safe_category(error: Exception) -> str:
     text = str(error).lower()
     if "mcp" in type(error).__name__.lower():
         return "MCP connection/tool error"
+    if any(term in text for term in ("preflight", "wsl", "logon session")):
+        return "WSL/Docker connection error"
     if any(term in text for term in ("401", "403", "unauthorized", "forbidden", "permission")):
         return "permission/authentication error"
     if any(term in text for term in ("429", "rate limit", "quota", "500", "502", "503", "504", "timeout", "connection")):
