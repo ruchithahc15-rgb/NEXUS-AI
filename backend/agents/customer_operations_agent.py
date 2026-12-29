@@ -1,0 +1,388 @@
+"""Read-only Customer Operations Agent backed by PostgreSQL and Stripe MCP."""
+
+import json
+import re
+from typing import Annotated, Any, TypedDict
+
+from langchain_core.messages import BaseMessage, SystemMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+
+from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.llm.llm_fallback import ainvoke_with_fallback
+from backend.mcp_servers.client_manager import MCPClientManager
+
+
+CUSTOMER_OPERATIONS_SYSTEM_PROMPT = """
+You are NEXUS-AI, a Customer Operations Agent.
+
+Use the available PostgreSQL and Stripe Mock MCP tools to investigate customer
+support and payment questions. You may:
+- Find unresolved payment-related complaints.
+- Identify relevant customers and payment issues from retrieved records.
+- Retrieve payment details and support-ticket information.
+- Explain complaint status, priority and payment status.
+- Recommend appropriate next investigative or customer-support actions.
+
+Rules:
+- Use only the available read-only MCP tools.
+- Never issue refunds, modify payments, update tickets or change customer data.
+- Never invent customer, payment, ticket, status or amount information.
+- Clearly distinguish confirmed data, missing data, valid empty results and tool failures.
+- Do not claim that no data exists when a tool is unavailable or failed.
+- For payment complaint investigations, treat the deterministic PostgreSQL/Stripe
+  reconciliation evidence supplied by the system as authoritative. If sources
+  conflict or data is missing, state that explicitly and do not resolve it by guesswork.
+- Do not claim funds were captured or not captured, orders were fulfilled or not
+  fulfilled, or gateway/fraud/risk causes unless a tool explicitly returned that data.
+- Minimize personal information in the response. Do not repeat email addresses or
+  other unnecessary personal data unless it is essential to answer the question.
+- Explain when the available tools cannot perform the requested lookup.
+"""
+
+
+class CustomerOperationsState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+
+_WRITE_TOOL_MARKERS = (
+    "create", "update", "delete", "refund", "charge", "modify", "cancel",
+)
+_PAYMENT_COMPLAINT_TERMS = (
+    "payment complaint", "payment issue", "payment failure", "failed payment",
+    "unresolved payment", "payment ticket", "payment support",
+)
+
+
+def _read_only_tools(tools: list[Any]) -> list[Any]:
+    """Keep only tools whose registered names are not write-like operations."""
+    return [
+        tool
+        for tool in tools
+        if not any(marker in getattr(tool, "name", "").lower() for marker in _WRITE_TOOL_MARKERS)
+    ]
+
+
+def _tool_fields(tool: Any) -> set[str]:
+    schema = getattr(tool, "args_schema", None)
+    fields = getattr(schema, "model_fields", None) or {}
+    return set(fields)
+
+
+def _is_payment_complaint_question(question: str) -> bool:
+    question = (question or "").casefold()
+    return any(term in question for term in _PAYMENT_COMPLAINT_TERMS) or (
+        "payment" in question
+        and any(term in question for term in ("complaint", "ticket", "support", "unresolved"))
+    )
+
+
+def _json_value(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _walk_dicts(value: Any):
+    value = _json_value(value)
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def _is_empty_result(value: Any) -> bool:
+    parsed = _json_value(value)
+    return parsed == "(empty result)" or parsed in (None, "", {}, [])
+
+
+def _safe_tool_failure(error: Exception) -> str:
+    return f"{type(error).__name__}: tool invocation failed"
+
+
+async def _invoke_read_only_tool(tool: Any | None, arguments: dict[str, Any]):
+    if tool is None:
+        return False, "tool unavailable"
+    try:
+        return True, await tool.ainvoke(arguments)
+    except Exception as error:
+        return False, _safe_tool_failure(error)
+
+
+def _complaint_records(value: Any) -> list[dict[str, Any]]:
+    records = []
+    for item in _walk_dicts(value):
+        if any(key in item for key in ("order_id", "payment_id", "ticket_id")):
+            records.append(item)
+    return records
+
+
+def _stripe_records(value: Any) -> list[dict[str, Any]]:
+    records = []
+    for item in _walk_dicts(value):
+        if any(key in item for key in ("order_id", "payment_id")):
+            records.append(item)
+    return records
+
+
+def _same_identifier(left: Any, right: Any) -> bool:
+    return left is not None and right is not None and str(left) == str(right)
+
+
+def _complaint_key(record: dict[str, Any]) -> tuple[str, str, str]:
+    return tuple(
+        "" if record.get(field) is None else str(record.get(field))
+        for field in ("ticket_id", "order_id", "payment_id")
+    )
+
+
+def _status(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value).strip().casefold() or None
+
+
+def _strict_payment_matches(
+    complaint: dict[str, Any], stripe_records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    payment_id = complaint.get("payment_id")
+    order_id = complaint.get("order_id")
+    if payment_id is not None and order_id is not None:
+        return [
+            record for record in stripe_records
+            if _same_identifier(record.get("payment_id"), payment_id)
+            and _same_identifier(record.get("order_id"), order_id)
+        ]
+    if payment_id is not None:
+        return [
+            record for record in stripe_records
+            if _same_identifier(record.get("payment_id"), payment_id)
+        ]
+    if order_id is not None:
+        return [
+            record for record in stripe_records
+            if _same_identifier(record.get("order_id"), order_id)
+        ]
+    return []
+
+
+async def investigate_payment_complaints(tools: list[Any]) -> str:
+    """Deterministically join PostgreSQL complaints to Stripe payment details."""
+    postgres_tool = next(
+        (tool for tool in tools if getattr(tool, "name", "") == "postgres__get_unresolved_payment_complaints"),
+        None,
+    )
+    evidence = ["Deterministic payment complaint investigation:"]
+    postgres_ok, postgres_result = await _invoke_read_only_tool(postgres_tool, {})
+    if not postgres_ok:
+        return "\n".join(evidence + [f"PostgreSQL complaint lookup failed: {postgres_result}"])
+    if _is_empty_result(postgres_result):
+        return "\n".join(
+            evidence + [
+                "PostgreSQL complaint lookup returned a valid empty result; "
+                "Stripe lookups were skipped."
+            ]
+        )
+
+    complaint_rows = _complaint_records(postgres_result)
+    if not complaint_rows:
+        return "\n".join(evidence + ["PostgreSQL complaint lookup returned no parseable complaint records."])
+
+    unique_complaints: list[dict[str, Any]] = []
+    seen_complaints: set[tuple[str, str, str]] = set()
+    duplicate_rows = 0
+    duplicate_keys: list[tuple[str, str, str]] = []
+    for complaint in complaint_rows:
+        key = _complaint_key(complaint)
+        if key in seen_complaints:
+            duplicate_rows += 1
+            duplicate_keys.append(key)
+            continue
+        seen_complaints.add(key)
+        unique_complaints.append(complaint)
+
+    stripe_tool = next(
+        (tool for tool in tools if getattr(tool, "name", "") == "stripe_mock__get_payment_details"),
+        None,
+    )
+    stripe_fields = _tool_fields(stripe_tool)
+    counts = {
+        "postgres_complaint_records": len(complaint_rows),
+        "unique_complaint_records": len(unique_complaints),
+        "duplicate_complaint_records": duplicate_rows,
+        "matching_stripe_payments": 0,
+        "missing_stripe_records": 0,
+        "conflicting_payment_statuses": 0,
+        "stripe_lookup_errors": 0,
+        "ambiguous_payment_relationships": 0,
+        "identifier_conflicts": 0,
+    }
+    if duplicate_keys:
+        evidence.append(f"Duplicate PostgreSQL complaint keys preserved: {duplicate_keys!r}")
+    seen_lookups: set[tuple[str, str]] = set()
+
+    for index, complaint in enumerate(unique_complaints, start=1):
+        order_id = complaint.get("order_id")
+        payment_id = complaint.get("payment_id")
+        postgres_status = complaint.get("payment_status")
+        evidence.append(
+            f"Complaint {index} PostgreSQL source: order_id={order_id!r}; "
+            f"payment_id={payment_id!r}; payment_status={postgres_status!r}; "
+            f"priority={complaint.get('priority')!r}; status={complaint.get('status')!r};"
+        )
+
+        lookup_field = None
+        lookup_value = None
+        if payment_id is not None and "payment_id" in stripe_fields:
+            lookup_field, lookup_value = "payment_id", payment_id
+        elif order_id is not None and "order_id" in stripe_fields:
+            lookup_field, lookup_value = "order_id", order_id
+        if lookup_field is None:
+            counts["ambiguous_payment_relationships"] += 1
+            evidence.append(
+                f"Complaint {index} Stripe lookup unavailable: no compatible payment identifier schema."
+            )
+            continue
+
+        lookup_key = (lookup_field, str(lookup_value))
+        if lookup_key in seen_lookups:
+            continue
+        seen_lookups.add(lookup_key)
+        stripe_ok, stripe_result = await _invoke_read_only_tool(
+            stripe_tool, {lookup_field: lookup_value}
+        )
+        if not stripe_ok:
+            counts["stripe_lookup_errors"] += 1
+            evidence.append(f"Complaint {index} Stripe lookup error: {stripe_result}")
+            continue
+        if _is_empty_result(stripe_result):
+            counts["missing_stripe_records"] += 1
+            evidence.append(f"Complaint {index} Stripe record missing: valid empty result.")
+            continue
+
+        stripe_records = _stripe_records(stripe_result)
+        matches = _strict_payment_matches(complaint, stripe_records)
+        if not matches:
+            partial_matches = [
+                record for record in stripe_records
+                if (
+                    payment_id is not None
+                    and _same_identifier(record.get("payment_id"), payment_id)
+                ) or (
+                    order_id is not None
+                    and _same_identifier(record.get("order_id"), order_id)
+                )
+            ]
+            if payment_id is not None and order_id is not None and partial_matches:
+                counts["identifier_conflicts"] += 1
+                counts["ambiguous_payment_relationships"] += 1
+                evidence.append(
+                    f"Complaint {index} Stripe identifier conflict: neither payment_id and order_id matched together."
+                )
+            else:
+                counts["missing_stripe_records"] += 1
+            evidence.append(f"Complaint {index} Stripe record missing: no matching identifier.")
+            continue
+
+        counts["matching_stripe_payments"] += len(matches)
+        if len(matches) > 1:
+            counts["ambiguous_payment_relationships"] += 1
+        stripe_statuses = [
+            _status(record.get("payment_status")) for record in matches
+            if _status(record.get("payment_status")) is not None
+        ]
+        all_statuses = set(stripe_statuses)
+        if _status(postgres_status) is not None:
+            all_statuses.add(_status(postgres_status))
+        if len(all_statuses) > 1:
+            counts["conflicting_payment_statuses"] += 1
+            reconciliation = "conflicting payment statuses"
+        else:
+            reconciliation = "matching records"
+        evidence.append(
+            f"Complaint {index} Stripe source records: {json.dumps(matches, default=str)}; "
+            f"reconciliation={reconciliation}; matching_payment_count={len(matches)}."
+        )
+    evidence.append(
+        "FINAL AUTHORITATIVE AGGREGATES (computed from tool results; do not alter): "
+        + json.dumps(counts, sort_keys=True)
+    )
+    return "\n".join(evidence)
+
+
+async def load_customer_operations_tools():
+    manager = MCPClientManager()
+    try:
+        await manager.connect_postgres()
+        await manager.connect_stripe_mock()
+        tools = await load_agent_tools(manager, ["postgres", "stripe_mock"])
+        return manager, _read_only_tools(tools)
+    except Exception:
+        await manager.disconnect()
+        raise
+
+
+async def call_llm(
+    state: CustomerOperationsState,
+    tools: list[Any],
+    investigation_evidence: str | None = None,
+):
+    messages = [
+        SystemMessage(content=CUSTOMER_OPERATIONS_SYSTEM_PROMPT),
+    ]
+    if investigation_evidence:
+        messages.append(SystemMessage(content=investigation_evidence))
+    messages.extend([
+        *state["messages"],
+    ])
+    response = await ainvoke_with_fallback(messages=messages, tools=tools)
+    return {"messages": [response]}
+
+
+def create_tool_node(tools: list[Any]) -> ToolNode:
+    return ToolNode(tools, handle_tool_errors=True)
+
+
+def should_continue(state: CustomerOperationsState):
+    last_message = state["messages"][-1]
+    if getattr(last_message, "tool_calls", None):
+        return "tools"
+    return END
+
+
+async def build_customer_operations_graph(question: str | None = None):
+    manager, tools = await load_customer_operations_tools()
+    investigation_evidence = None
+    if question and _is_payment_complaint_question(question):
+        investigation_evidence = await investigate_payment_complaints(tools)
+    graph = StateGraph(CustomerOperationsState)
+
+    async def agent_node(state: CustomerOperationsState):
+        return await call_llm(state, tools, investigation_evidence)
+
+    graph.add_node("agent", agent_node)
+    graph.add_node("tools", create_tool_node(tools))
+    graph.add_edge(START, "agent")
+    graph.add_conditional_edges(
+        "agent",
+        should_continue,
+        {"tools": "tools", END: END},
+    )
+    graph.add_edge("tools", "agent")
+    return graph.compile(), manager
+
+
+async def run_customer_operations_agent(question: str):
+    graph, manager = await build_customer_operations_graph(question)
+    try:
+        result = await graph.ainvoke({"messages": [("user", question)]})
+        return result["messages"][-1].content
+    finally:
+        await manager.disconnect()
