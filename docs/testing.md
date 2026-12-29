@@ -123,3 +123,12 @@ when a provider response supplies usage metadata; no cost is inferred when it
 does not. Quality evaluation checks response completeness and uncertainty
 markers, not factual correctness. Live service health is never inferred from a
 mocked test or an empty counter.
+
+## Scalability and deployment tests
+
+`backend/test_runtime_infrastructure.py` covers TTL expiration/invalidation,
+bounded background job completion, cancellation and shutdown cleanup. CI also
+validates dependency consistency and `docker compose config` without starting
+external services. Load and stress tests should run against an isolated test
+database and mocked MCP/LLM services before production rollout; no external
+load test is claimed by this repository.

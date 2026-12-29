@@ -1,0 +1,31 @@
+name: NEXUS-AI CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      NEXUS_DB_PASSWORD: ci-only-password
+      NEXUS_MCP_DB_PASSWORD: ci-only-password
+      NEXUS_ENV: testing
+      NEXUS_OBSERVABILITY_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip check
+      - run: python -m pytest backend -q -rs
+      - run: git diff --check
+
+  container-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config
+        env:
+          NEXUS_DB_PASSWORD: ci-only-password

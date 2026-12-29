@@ -239,3 +239,21 @@ healthy/degraded summary. It cannot prove external GitHub, Jira, Slack,
 database or provider availability. Troubleshooting should correlate a
 structured event's `trace_id` with component events, then inspect status,
 failure category and latency counters.
+
+## 11. Deployment and scalability
+
+The production baseline is a non-root `Dockerfile` plus Compose services for
+the API and PostgreSQL. `NEXUS_ENV` selects development, testing or production
+profiles, while database pool and runtime concurrency settings remain
+environment-driven. PostgreSQL uses SQLAlchemy pre-ping, bounded pool size and
+connection recycling.
+
+Long-running requests can use the process-local background job manager through
+the `/api/v1/agents/jobs` endpoints. It bounds concurrent orchestrator tasks,
+supports cancellation, expires result records with a TTL cache and cancels
+remaining tasks during application shutdown. It does not replace a durable
+distributed queue or result store for multi-replica deployments.
+
+CI runs dependency checks, the backend suite, Compose syntax validation and
+diff hygiene. It does not deploy or start external OAuth-backed MCP servers.
+Backup and rollback procedures are documented in `docs/deployment.md`.

@@ -1,22 +1,36 @@
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
+from contextlib import asynccontextmanager
 
 from database.config import engine
 from backend.routers.business import router as business_router
 from backend.routers.customers import router as customers_router
+from backend.routers.agents import router as agents_router
+from backend.agents.job_manager import AgentJobManager
 from backend.observability import health_snapshot
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    application.state.agent_jobs = AgentJobManager()
+    try:
+        yield
+    finally:
+        await application.state.agent_jobs.shutdown()
 
 
 app = FastAPI(
     title="NEXUS AI",
     description="Enterprise AI Operations & Decision Intelligence Platform",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 
 # Register API routers
 app.include_router(business_router)
 app.include_router(customers_router)
+app.include_router(agents_router)
 
 
 @app.get("/")

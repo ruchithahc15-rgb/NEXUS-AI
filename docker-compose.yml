@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${NEXUS_DB_NAME:-nexus_ai}
+      POSTGRES_USER: ${NEXUS_DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${NEXUS_DB_PASSWORD:?NEXUS_DB_PASSWORD must be supplied}
+    volumes:
+      - nexus-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NEXUS_ENV: production
+      NEXUS_DB_HOST: postgres
+      NEXUS_DB_PORT: 5432
+      NEXUS_DB_NAME: ${NEXUS_DB_NAME:-nexus_ai}
+      NEXUS_DB_USERNAME: ${NEXUS_DB_USERNAME:-postgres}
+      NEXUS_DB_PASSWORD: ${NEXUS_DB_PASSWORD:?NEXUS_DB_PASSWORD must be supplied}
+      NEXUS_OBSERVABILITY_ENABLED: ${NEXUS_OBSERVABILITY_ENABLED:-true}
+      LLM_PROVIDERS: ${LLM_PROVIDERS:-google}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY-}
+    ports:
+      - "${NEXUS_API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  nexus-postgres-data:

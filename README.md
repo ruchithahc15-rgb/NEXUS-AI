@@ -149,3 +149,23 @@ services are healthy.
 Response-quality evaluation is a conservative offline signal that marks empty,
 short, incomplete or uncertainty-containing responses. It is not a factual
 truth detector and does not replace evidence verification.
+
+## Deployment and scalability
+
+`Dockerfile` and `docker-compose.yml` provide a non-root API container with a
+health check and a PostgreSQL service. Use `docker-compose.dev.yml` only for
+local development. Runtime profiles are selected with `NEXUS_ENV` values of
+`development`, `testing` or `production`; deployment secrets are supplied by
+the environment or a secret manager.
+
+The API supports bounded background orchestrator jobs through
+`POST /api/v1/agents/jobs` and `GET /api/v1/agents/jobs/{job_id}`. Job records
+are process-local, bounded by concurrency and TTL, and cleaned up on shutdown;
+multiple replicas require an external queue and durable result store. Database
+pooling is configurable through the `NEXUS_DB_*` settings documented in
+[`docs/deployment.md`](docs/deployment.md).
+
+The CI workflow runs dependency checks, backend tests, Compose configuration
+validation and diff hygiene. It does not deploy or claim live MCP/OAuth
+validation. See [`docs/deployment.md`](docs/deployment.md) for backup,
+rollback and recovery procedures.
