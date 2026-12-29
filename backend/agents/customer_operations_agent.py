@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import BaseMessage, SystemMessage
@@ -34,6 +35,9 @@ Rules:
 - For payment complaint investigations, treat the deterministic PostgreSQL/Stripe
   reconciliation evidence supplied by the system as authoritative. If sources
   conflict or data is missing, state that explicitly and do not resolve it by guesswork.
+- Priority counts and reconciliation totals in the authoritative aggregate evidence
+  are programmatically calculated. Repeat them exactly; do not recalculate, alter,
+  rebalance or infer different totals.
 - Do not claim funds were captured or not captured, orders were fulfilled or not
   fulfilled, or gateway/fraud/risk causes unless a tool explicitly returned that data.
 - Minimize personal information in the response. Do not repeat email addresses or
@@ -208,6 +212,11 @@ async def investigate_payment_complaints(tools: list[Any]) -> str:
         seen_complaints.add(key)
         unique_complaints.append(complaint)
 
+    priority_counts = Counter(
+        str(complaint.get("priority") or "").strip() or "Unknown"
+        for complaint in unique_complaints
+    )
+
     stripe_tool = next(
         (tool for tool in tools if getattr(tool, "name", "") == "stripe_mock__get_payment_details"),
         None,
@@ -223,6 +232,7 @@ async def investigate_payment_complaints(tools: list[Any]) -> str:
         "stripe_lookup_errors": 0,
         "ambiguous_payment_relationships": 0,
         "identifier_conflicts": 0,
+        "priority_counts": dict(sorted(priority_counts.items())),
     }
     if duplicate_keys:
         evidence.append(f"Duplicate PostgreSQL complaint keys preserved: {duplicate_keys!r}")

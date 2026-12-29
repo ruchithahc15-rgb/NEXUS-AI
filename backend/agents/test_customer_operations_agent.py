@@ -246,6 +246,58 @@ def test_duplicate_complaints_are_counted_but_not_silently_requeried():
     assert "Duplicate PostgreSQL complaint keys preserved" in evidence
 
 
+def test_priority_counts_include_critical_high_and_unknown_after_deduplication():
+    postgres = FakeTool(
+        "postgres__get_unresolved_payment_complaints",
+        '[{"ticket_id":1,"order_id":401,"priority":" Critical "},'
+        '{"ticket_id":2,"order_id":402,"priority":"High"},'
+        '{"ticket_id":3,"order_id":403,"priority":""},'
+        '{"ticket_id":4,"order_id":404}]',
+    )
+    stripe = SchemaFakeTool(
+        "stripe_mock__get_payment_details",
+        {"payment_id": int, "order_id": int},
+        "[]",
+    )
+    evidence = asyncio.run(investigate_payment_complaints([postgres, stripe]))
+    counts = extract_aggregates(evidence)
+    assert counts["priority_counts"] == {"Critical": 1, "High": 1, "Unknown": 2}
+
+
+def test_duplicate_rows_do_not_inflate_priority_counts():
+    postgres = FakeTool(
+        "postgres__get_unresolved_payment_complaints",
+        '[{"ticket_id":1,"order_id":405,"priority":"Critical"},'
+        '{"ticket_id":1,"order_id":405,"priority":"Critical"},'
+        '{"ticket_id":2,"order_id":406,"priority":"High"}]',
+    )
+    stripe = SchemaFakeTool(
+        "stripe_mock__get_payment_details",
+        {"payment_id": int, "order_id": int},
+        "[]",
+    )
+    evidence = asyncio.run(investigate_payment_complaints([postgres, stripe]))
+    counts = extract_aggregates(evidence)
+    assert counts["priority_counts"] == {"Critical": 1, "High": 1}
+
+
+def test_identical_inputs_produce_identical_priority_counts():
+    payload = '[{"ticket_id":1,"order_id":407,"priority":"High"},{"ticket_id":2,"order_id":408}]'
+
+    def run_once():
+        postgres = FakeTool("postgres__get_unresolved_payment_complaints", payload)
+        stripe = SchemaFakeTool(
+            "stripe_mock__get_payment_details",
+            {"payment_id": int, "order_id": int},
+            "[]",
+        )
+        return extract_aggregates(
+            asyncio.run(investigate_payment_complaints([postgres, stripe]))
+        )["priority_counts"]
+
+    assert run_once() == run_once() == {"High": 1, "Unknown": 1}
+
+
 def test_identifier_matching_requires_both_identifiers_when_both_exist():
     postgres = FakeTool(
         "postgres__get_unresolved_payment_complaints",
@@ -439,6 +491,7 @@ def test_payment_complaint_evidence_is_passed_to_final_llm_synthesis():
         str(message.content) for message in invoke.await_args.kwargs["messages"]
     )
     assert '"postgres_complaint_records": 1' in evidence
+    assert '"priority_counts": {"High": 1}' in evidence
     assert "order_id=505" in evidence
     assert "matching records" in evidence
 
