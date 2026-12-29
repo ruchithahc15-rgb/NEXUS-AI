@@ -51,6 +51,16 @@ retrieves PostgreSQL complaint records, looks up eligible Stripe Mock payment
 records, reconciles identifiers and statuses, calculates authoritative
 aggregates, and passes the evidence to final LLM synthesis.
 
+### Unified orchestrator
+
+`backend/agents/agent_orchestrator.py` provides
+`run_agent_orchestrator(question)`. It validates input, scores explicit domain
+terms, routes to exactly one existing public runner, and returns an
+`AgentRunResult` containing status, selected agent, matched terms, result
+message and a sanitized error category. Unsupported or equally matched intent
+returns `needs_clarification` without creating an MCP session. Each request
+keeps local state, so concurrent requests do not share managers or evidence.
+
 ## 3. LangGraph workflow and orchestration
 
 The agents use a typed message state with LangGraph's `add_messages` reducer.
@@ -72,6 +82,12 @@ the MCP manager after graph execution.
 The DevOps graph adds a deterministic investigation phase before final
 synthesis. The Customer Operations graph adds deterministic complaint/Stripe
 reconciliation for payment-complaint questions before the normal tool loop.
+
+All three public runners use the shared execution helper. Graph construction
+and invocation share one overall deadline; each adapted MCP tool call has its
+own deadline. Cancellation propagates to the caller while manager cleanup
+runs. Timeout values are configurable with `NEXUS_AGENT_TIMEOUT_SECONDS`,
+`NEXUS_MCP_TOOL_TIMEOUT_SECONDS` and `NEXUS_AGENT_CLEANUP_TIMEOUT_SECONDS`.
 
 ## 4. MCP client manager
 

@@ -14,7 +14,28 @@ from langgraph.graph import END, StateGraph, START
 
 from backend.llm.llm_fallback import ainvoke_with_fallback
 from backend.mcp_servers.client_manager import MCPClientManager
-from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.agents.agent_execution import disconnect_manager_safely, run_agent_graph
+from backend.agents.mcp_tool_adapter import filter_read_only_tools, load_agent_tools
+
+
+DEVOPS_READ_ONLY_TOOLS = frozenset({
+    "github__actions_list",
+    "github__actions_get",
+    "github__get_job_logs",
+    "github__list_workflows",
+    "github__list_workflow_runs",
+    "github__get_workflow_run",
+    "github__list_workflow_jobs",
+    "jira__getAccessibleAtlassianResources",
+    "jira__searchJiraIssuesUsingJql",
+    "jira__search_issues",
+    "jira__searchJiraIssues",
+    "jira__search_jira_issues_using_jql",
+    "slack__slack_search_public",
+    "slack__slack_search_messages",
+    "slack__slack_list_user_channels",
+    "slack__slack_read_channel",
+})
 
 
 DEVOPS_SYSTEM_PROMPT = """
@@ -782,11 +803,11 @@ async def load_devops_tools():
             ["github", "jira", "slack"]
         )
 
-        return manager, tools
+        return manager, filter_read_only_tools(tools, DEVOPS_READ_ONLY_TOOLS)
 
 
-    except Exception:
-        await manager.disconnect()
+    except BaseException:
+        await disconnect_manager_safely(manager)
         raise
 
 
@@ -835,47 +856,51 @@ def should_continue(state: DevOpsState):
 
 async def build_devops_graph(repository: tuple[str, str] | None = None):
     manager, tools = await load_devops_tools()
-    github_evidence = None
-    jira_evidence = None
-    slack_evidence = None
-    if repository:
-        github_evidence = await investigate_github_actions(
-            tools, repository[0], repository[1]
+    try:
+        github_evidence = None
+        jira_evidence = None
+        slack_evidence = None
+        if repository:
+            github_evidence = await investigate_github_actions(
+                tools, repository[0], repository[1]
+            )
+            jira_evidence = await investigate_jira_issues(
+                tools, repository, github_evidence
+            )
+            slack_evidence = await investigate_slack(
+                tools, repository, github_evidence, jira_evidence
+            )
+
+        graph = StateGraph(DevOpsState)
+
+        async def agent_node(state):
+            investigation_evidence = "\n".join(
+                part
+                for part in (github_evidence, jira_evidence, slack_evidence)
+                if part
+            )
+            return await call_llm(state, tools, repository, investigation_evidence)
+
+        graph.add_node("agent", agent_node)
+        graph.add_node("tools", create_tool_node(tools))
+
+        graph.add_edge(START, "agent")
+
+        graph.add_conditional_edges(
+            "agent",
+            should_continue,
+            {
+                "tools": "tools",
+                END: END,
+            }
         )
-        jira_evidence = await investigate_jira_issues(
-            tools, repository, github_evidence
-        )
-        slack_evidence = await investigate_slack(
-            tools, repository, github_evidence, jira_evidence
-        )
 
-    graph = StateGraph(DevOpsState)
+        graph.add_edge("tools", "agent")
 
-    async def agent_node(state):
-        investigation_evidence = "\n".join(
-            part
-            for part in (github_evidence, jira_evidence, slack_evidence)
-            if part
-        )
-        return await call_llm(state, tools, repository, investigation_evidence)
-
-    graph.add_node("agent", agent_node)
-    graph.add_node("tools", create_tool_node(tools))
-
-    graph.add_edge(START, "agent")
-
-    graph.add_conditional_edges(
-        "agent",
-        should_continue,
-        {
-            "tools": "tools",
-            END: END,
-        }
-    )
-
-    graph.add_edge("tools", "agent")
-
-    return graph.compile(), manager
+        return graph.compile(), manager
+    except BaseException:
+        await disconnect_manager_safely(manager)
+        raise
 
 
 async def run_devops_agent(question: str):
@@ -883,16 +908,13 @@ async def run_devops_agent(question: str):
     if repository is None:
         return repository_request_message()
 
-    graph, manager = await build_devops_graph(repository)
-
-    try:
-        result = await graph.ainvoke({
+    result = await run_agent_graph(
+        build_devops_graph(repository),
+        {
             "messages": [
                 ("user", question)
             ]
-        })
-
-        return result["messages"][-1].content
-
-    finally:
-        await manager.disconnect()
+        },
+        "DevOps",
+    )
+    return result["messages"][-1].content

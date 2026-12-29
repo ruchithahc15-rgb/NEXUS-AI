@@ -10,7 +10,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
-from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.agents.agent_execution import disconnect_manager_safely, run_agent_graph
+from backend.agents.mcp_tool_adapter import filter_read_only_tools, load_agent_tools
 from backend.llm.llm_fallback import ainvoke_with_fallback
 from backend.mcp_servers.client_manager import MCPClientManager
 
@@ -58,14 +59,28 @@ _PAYMENT_COMPLAINT_TERMS = (
     "unresolved payment", "payment ticket", "payment support",
 )
 
+CUSTOMER_OPERATIONS_READ_ONLY_TOOLS = frozenset({
+    "postgres__check_database_connection",
+    "postgres__get_monthly_sales",
+    "postgres__get_revenue_comparison",
+    "postgres__get_payment_failure_analysis",
+    "postgres__get_product_revenue_analysis",
+    "postgres__get_regional_revenue_analysis",
+    "postgres__get_unresolved_payment_complaints",
+    "postgres__get_complaint_summary",
+    "stripe_mock__get_payment_records",
+    "stripe_mock__get_payment_details",
+    "stripe_mock__get_payment_summary",
+    "stripe_mock__get_payment_failure_analysis",
+    "stripe_mock__get_support_tickets",
+    "stripe_mock__get_payment_related_complaints",
+    "stripe_mock__get_payment_issue_overview",
+})
+
 
 def _read_only_tools(tools: list[Any]) -> list[Any]:
-    """Keep only tools whose registered names are not write-like operations."""
-    return [
-        tool
-        for tool in tools
-        if not any(marker in getattr(tool, "name", "").lower() for marker in _WRITE_TOOL_MARKERS)
-    ]
+    """Keep only explicitly approved PostgreSQL and Stripe Mock tools."""
+    return filter_read_only_tools(tools, CUSTOMER_OPERATIONS_READ_ONLY_TOOLS)
 
 
 def _tool_fields(tool: Any) -> set[str]:
@@ -334,8 +349,8 @@ async def load_customer_operations_tools():
         await manager.connect_stripe_mock()
         tools = await load_agent_tools(manager, ["postgres", "stripe_mock"])
         return manager, _read_only_tools(tools)
-    except Exception:
-        await manager.disconnect()
+    except BaseException:
+        await disconnect_manager_safely(manager)
         raise
 
 
@@ -369,30 +384,34 @@ def should_continue(state: CustomerOperationsState):
 
 async def build_customer_operations_graph(question: str | None = None):
     manager, tools = await load_customer_operations_tools()
-    investigation_evidence = None
-    if question and _is_payment_complaint_question(question):
-        investigation_evidence = await investigate_payment_complaints(tools)
-    graph = StateGraph(CustomerOperationsState)
+    try:
+        investigation_evidence = None
+        if question and _is_payment_complaint_question(question):
+            investigation_evidence = await investigate_payment_complaints(tools)
+        graph = StateGraph(CustomerOperationsState)
 
-    async def agent_node(state: CustomerOperationsState):
-        return await call_llm(state, tools, investigation_evidence)
+        async def agent_node(state: CustomerOperationsState):
+            return await call_llm(state, tools, investigation_evidence)
 
-    graph.add_node("agent", agent_node)
-    graph.add_node("tools", create_tool_node(tools))
-    graph.add_edge(START, "agent")
-    graph.add_conditional_edges(
-        "agent",
-        should_continue,
-        {"tools": "tools", END: END},
-    )
-    graph.add_edge("tools", "agent")
-    return graph.compile(), manager
+        graph.add_node("agent", agent_node)
+        graph.add_node("tools", create_tool_node(tools))
+        graph.add_edge(START, "agent")
+        graph.add_conditional_edges(
+            "agent",
+            should_continue,
+            {"tools": "tools", END: END},
+        )
+        graph.add_edge("tools", "agent")
+        return graph.compile(), manager
+    except BaseException:
+        await disconnect_manager_safely(manager)
+        raise
 
 
 async def run_customer_operations_agent(question: str):
-    graph, manager = await build_customer_operations_graph(question)
-    try:
-        result = await graph.ainvoke({"messages": [("user", question)]})
-        return result["messages"][-1].content
-    finally:
-        await manager.disconnect()
+    result = await run_agent_graph(
+        build_customer_operations_graph(question),
+        {"messages": [("user", question)]},
+        "Customer Operations",
+    )
+    return result["messages"][-1].content

@@ -12,6 +12,11 @@ NEXUS-AI is an enterprise operations and decision-intelligence platform. Its age
 
 The DevOps evidence sequence is GitHub Actions, Jira, Slack, then final LLM synthesis. Customer Operations deterministically retrieves PostgreSQL complaints, looks up eligible Stripe Mock records, reconciles the results and supplies authoritative aggregates to final synthesis.
 
+The unified `run_agent_orchestrator(question)` entry point validates input,
+routes by explicit operational intent, delegates to one existing agent runner,
+and returns a structured status: `completed`, `failed`, `timed_out`, `invalid`
+or `needs_clarification`.
+
 ## Technology stack
 
 - Python, FastAPI and SQLAlchemy
@@ -85,6 +90,20 @@ from backend.agents.customer_operations_agent import run_customer_operations_age
 print(asyncio.run(run_customer_operations_agent("Find unresolved payment-related complaints.")))
 '@ | .\.venv\Scripts\python.exe -
 ```
+
+Run the unified orchestrator:
+
+```powershell
+@'
+import asyncio
+from backend.agents.agent_orchestrator import run_agent_orchestrator
+result = asyncio.run(run_agent_orchestrator("Investigate the latest failed GitHub deployment."))
+print(result.as_dict())
+'@ | .\.venv\Scripts\python.exe -
+```
+
+Unsupported or equally matched intent returns `needs_clarification` without
+opening MCP connections.
 
 The live, read-only GitHub Actions verification helper is `backend/mcp_servers/test_github_actions_live.py`; it uses the configured repository and only inspects Actions data.
 

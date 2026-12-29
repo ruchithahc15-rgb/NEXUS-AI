@@ -7,7 +7,27 @@ from langgraph.graph import StateGraph, START
 
 from backend.llm.llm_fallback import ainvoke_with_fallback
 from backend.mcp_servers.client_manager import MCPClientManager
-from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.agents.agent_execution import disconnect_manager_safely, run_agent_graph
+from backend.agents.mcp_tool_adapter import filter_read_only_tools, load_agent_tools
+
+
+BI_READ_ONLY_TOOLS = frozenset({
+    "postgres__check_database_connection",
+    "postgres__get_monthly_sales",
+    "postgres__get_revenue_comparison",
+    "postgres__get_payment_failure_analysis",
+    "postgres__get_product_revenue_analysis",
+    "postgres__get_regional_revenue_analysis",
+    "postgres__get_unresolved_payment_complaints",
+    "postgres__get_complaint_summary",
+    "stripe_mock__get_payment_records",
+    "stripe_mock__get_payment_details",
+    "stripe_mock__get_payment_summary",
+    "stripe_mock__get_payment_failure_analysis",
+    "stripe_mock__get_support_tickets",
+    "stripe_mock__get_payment_related_complaints",
+    "stripe_mock__get_payment_issue_overview",
+})
 
 BI_SYSTEM_PROMPT = """
 You are NEXUS-AI, an expert Business Intelligence Analyst.
@@ -53,10 +73,10 @@ async def load_business_intelligence_tools():
             ["postgres", "stripe_mock"]
         )
 
-        return manager, tools
+        return manager, filter_read_only_tools(tools, BI_READ_ONLY_TOOLS)
 
-    except Exception:
-        await manager.disconnect()
+    except BaseException:
+        await disconnect_manager_safely(manager)
         raise
 
 async def call_llm(state: BusinessIntelligenceState, tools):
@@ -85,41 +105,41 @@ def should_continue(state: BusinessIntelligenceState):
 
 async def build_business_intelligence_graph():
     manager, tools = await load_business_intelligence_tools()
+    try:
+        graph = StateGraph(BusinessIntelligenceState)
 
-    graph = StateGraph(BusinessIntelligenceState)
+        async def agent_node(state):
+            return await call_llm(state, tools)
 
-    async def agent_node(state):
-        return await call_llm(state, tools)
+        graph.add_node("agent", agent_node)
+        graph.add_node("tools", create_tool_node(tools))
 
-    graph.add_node("agent", agent_node)
-    graph.add_node("tools", create_tool_node(tools))
+        graph.add_edge(START, "agent")
 
-    graph.add_edge(START, "agent")
+        graph.add_conditional_edges(
+            "agent",
+            should_continue,
+            {
+                "tools": "tools",
+                END: END,
+            }
+        )
 
-    graph.add_conditional_edges(
-        "agent",
-        should_continue,
-        {
-            "tools": "tools",
-            END: END,
-        }
-    )
+        graph.add_edge("tools", "agent")
 
-    graph.add_edge("tools", "agent")
-
-    return graph.compile(), manager
+        return graph.compile(), manager
+    except BaseException:
+        await disconnect_manager_safely(manager)
+        raise
 
 async def run_business_intelligence_agent(question: str):
-    graph, manager = await build_business_intelligence_graph()
-
-    try:
-        result = await graph.ainvoke({
+    result = await run_agent_graph(
+        build_business_intelligence_graph(),
+        {
             "messages": [
                 ("user", question)
             ]
-        })
-
-        return result["messages"][-1].content
-
-    finally:
-        await manager.disconnect()
+        },
+        "Business Intelligence",
+    )
+    return result["messages"][-1].content

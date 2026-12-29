@@ -1,3 +1,4 @@
+import asyncio
 from ast import arguments
 import json
 import re
@@ -5,6 +6,22 @@ from typing import Any, Optional
 
 from pydantic import Field, create_model
 from langchain_core.tools import StructuredTool
+
+from backend.agents.agent_execution import get_mcp_tool_timeout_seconds
+
+
+def filter_read_only_tools(tools: list[Any], approved_names: set[str] | frozenset[str]) -> list[Any]:
+    """Return only tools explicitly approved by the requesting agent.
+
+    Tool names not present in the allowlist are excluded, including unknown and
+    newly added server tools. This is an enforcement boundary, not a prompt
+    convention.
+    """
+    approved = frozenset(approved_names)
+    return [
+        tool for tool in tools
+        if getattr(tool, "name", None) in approved
+    ]
 
 
 def _python_type(schema: dict):
@@ -90,10 +107,16 @@ async def load_agent_tools(mcp_manager, server_names):
                     if key in arguments and isinstance(arguments[key], str):
                         arguments[key] = arguments[key][:7]
 
-                result = await _session.call_tool(
-                    _tool_name,
-                    arguments,
-                )
+                timeout = get_mcp_tool_timeout_seconds()
+                try:
+                    result = await asyncio.wait_for(
+                        _session.call_tool(_tool_name, arguments),
+                        timeout=timeout,
+                    )
+                except asyncio.TimeoutError as error:
+                    raise TimeoutError(
+                        f"MCP tool '{_tool_name}' timed out after {timeout:g} seconds."
+                    ) from error
 
 
                 if getattr(result, "isError", False) or getattr(

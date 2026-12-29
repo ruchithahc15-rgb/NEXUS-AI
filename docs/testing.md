@@ -30,6 +30,11 @@ LangGraph, provider and database dependencies.
   Operations tests for PostgreSQL-first complaint investigation, Stripe lookup,
   reconciliation, duplicate and ambiguous records, deterministic aggregates,
   final synthesis grounding and cleanup. External calls are mocked.
+- `backend/agents/test_agent_orchestrator.py` covers routing, input validation,
+  structured statuses, sanitized failures, timeout results, concurrent request
+  isolation and cancellation.
+- `backend/agents/test_agent_execution_timeouts.py` covers shared deadlines,
+  MCP call cancellation and cleanup after timeout or cancellation.
 
 Run the agent modules individually:
 

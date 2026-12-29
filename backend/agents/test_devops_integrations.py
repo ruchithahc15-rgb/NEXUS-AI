@@ -948,7 +948,11 @@ def test_devops_loader_connects_all_servers_and_loads_tools():
         connect_slack=AsyncMock(),
         disconnect=AsyncMock(),
     )
-    tools = ["github-tool", "jira-tool", "slack-tool"]
+    tools = [
+        SimpleNamespace(name="github__actions_list"),
+        SimpleNamespace(name="jira__searchJiraIssuesUsingJql"),
+        SimpleNamespace(name="slack__slack_search_public"),
+    ]
 
     async def run():
         with (
