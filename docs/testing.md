@@ -1,0 +1,106 @@
+# NEXUS-AI Testing
+
+## 1. Testing overview
+
+NEXUS-AI uses pytest for automated tests. The suite combines mocked agent and
+LLM tests with API tests and explicit MCP connection checks. Ordinary tests do
+not require live OAuth, provider APIs or external MCP services unless a test is
+specifically run as a live integration check.
+
+## 2. Framework and dependencies
+
+Tests use Python's standard mocking utilities, `pytest`, `pytest-asyncio`/
+AnyIO support, FastAPI `TestClient`, LangChain message/tool objects, LangGraph
+graphs and MCP result/session types. The project is run from its virtual
+environment with the repository's installed FastAPI, MCP, LangChain,
+LangGraph, provider and database dependencies.
+
+## 3. Agent tests
+
+- `backend/agents/test_business_intelligence_agent.py` contains five
+  parameterized Business Intelligence live-integration scenarios. They are
+  marked skipped because they require live PostgreSQL/Stripe MCP and LLM
+  services.
+- `backend/agents/test_devops_integrations.py` contains focused DevOps tests
+  for repository selection, MCP structured/empty results, GitHub Actions
+  investigation, Jira correlation, Slack evidence, ordered phase execution,
+  final evidence delivery and read-only tool adaptation. External calls are
+  mocked.
+- `backend/agents/test_customer_operations_agent.py` contains Customer
+  Operations tests for PostgreSQL-first complaint investigation, Stripe lookup,
+  reconciliation, duplicate and ambiguous records, deterministic aggregates,
+  final synthesis grounding and cleanup. External calls are mocked.
+
+Run the agent modules individually:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend/agents/test_business_intelligence_agent.py -v
+.\.venv\Scripts\python.exe -m pytest backend/agents/test_devops_integrations.py -v
+.\.venv\Scripts\python.exe -m pytest backend/agents/test_customer_operations_agent.py -v
+```
+
+## 4. MCP integration and connection tests
+
+The following modules exercise MCP client management, tool discovery and local
+server clients:
+
+- `backend/mcp_servers/test_client_manager.py`
+- `backend/mcp_servers/test_all_mcp_connections.py`
+- `backend/mcp_servers/test_postgres_client.py`
+- `backend/mcp_servers/test_stripe_mock_client.py`
+- `backend/mcp_servers/test_github_actions_live.py`
+- `backend/agents/test_mcp_tool_adapter.py`
+
+The GitHub Actions helper is a read-only live verification script and requires
+Docker in Ubuntu WSL plus the configured GitHub MCP environment. Jira and Slack
+connection checks require their OAuth services and callback ports. Run live
+checks deliberately and never place credentials in output.
+
+Run the connection/client modules explicitly with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend/mcp_servers/test_client_manager.py -v
+.\.venv\Scripts\python.exe -m pytest backend/mcp_servers/test_all_mcp_connections.py -v
+.\.venv\Scripts\python.exe -m pytest backend/mcp_servers/test_postgres_client.py -v
+.\.venv\Scripts\python.exe -m pytest backend/mcp_servers/test_stripe_mock_client.py -v
+```
+
+## 5. LLM fallback tests
+
+`backend/llm/test_llm_fallback.py` covers provider ordering, synchronous and
+asynchronous invocation, tool binding, retryable provider failures, Gemini
+model-to-model fallback, provider fallback, safe failure summaries and
+non-retryable application errors.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend/llm/test_llm_fallback.py -v
+```
+
+## 6. Backend API tests
+
+`backend/tests/` uses FastAPI `TestClient` to cover health endpoints, business
+routes, customer routes, request validation, service errors and exception
+responses. Run all API tests with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend/tests -v
+```
+
+## 7. Full backend suite
+
+From the repository root, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend -v
+```
+
+The latest verified result is:
+
+```text
+124 passed, 5 skipped in 4.93s
+```
+
+The five skipped tests are the Business Intelligence live-integration tests in
+`backend/agents/test_business_intelligence_agent.py`. They require live
+PostgreSQL and Stripe MCP services plus a live LLM provider, so they are not
+part of the ordinary offline/backend verification run.
