@@ -132,3 +132,24 @@ validates dependency consistency and `docker compose config` without starting
 external services. Load and stress tests should run against an isolated test
 database and mocked MCP/LLM services before production rollout; no external
 load test is claimed by this repository.
+
+## Level 9 reliability and live checks
+
+`backend/test_level9_reliability.py` covers deterministic three-agent
+collaboration, concurrent request isolation, injected agent/MCP/LLM failures,
+evidence verification, response-quality signals and input hardening. The
+fixtures in `backend/testing/fixtures.py` are local and do not contain
+credentials or production records.
+
+The isolated live MCP suite is disabled by default. Run only the read-only
+checks explicitly with:
+
+```powershell
+$env:NEXUS_RUN_LIVE_TESTS = "1"
+.\.venv\Scripts\python.exe -m pytest backend/integration_tests/test_live_mcp_services.py -v
+```
+
+It checks tool discovery for PostgreSQL MCP and Stripe Mock MCP. GitHub, Jira
+and Slack require their external runtime/OAuth prerequisites and are not
+claimed live unless an explicit authenticated test succeeds. The ordinary
+backend suite skips the live module so CI remains deterministic.
