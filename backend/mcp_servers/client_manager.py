@@ -75,14 +75,97 @@ class MCPClientManager:
             return value
         return cls._read_env_file(project_root / ".env", key)
 
-    async def connect_postgres(self):
+    _ALLOWED_SUBPROCESS_OS_ENV_KEYS = (
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "PYTHONPATH",
+        "PYTHONUNBUFFERED",
+        "PYTHONIOENCODING",
+        "LANG",
+        "LC_ALL",
+        "NEXUS_ENV",
+        "NEXUS_DB_HOST",
+        "NEXUS_DB_PORT",
+        "NEXUS_DB_NAME",
+    )
+
+    @classmethod
+    def _build_mcp_subprocess_env(
+        cls,
+        project_root: Path,
+        *,
+        scope_token: str | None = None,
+        customer_scoped: bool = False,
+    ) -> dict[str, str]:
+        """Construct a minimal allowlisted environment for local MCP subprocesses.
+
+        Excludes parent secrets such as NEXUS_DB_PASSWORD, NEXUS_SESSION_SECRET,
+        LLM provider keys, and third-party tokens.
+        """
+        env: dict[str, str] = {}
+        for key in cls._ALLOWED_SUBPROCESS_OS_ENV_KEYS:
+            value = cls._read_project_env(project_root, key)
+            if value:
+                env[key] = value
+
+        if customer_scoped:
+            if not isinstance(scope_token, str) or not scope_token.strip():
+                raise PermissionError("Customer-scoped MCP connection requires a valid scope_token.")
+            scope_secret = cls._read_project_env(project_root, "NEXUS_MCP_SCOPE_SECRET")
+            if not scope_secret or len(scope_secret.strip()) < 32:
+                raise RuntimeError("NEXUS_MCP_SCOPE_SECRET is not configured for customer-scoped MCP.")
+            customer_db_password = cls._read_project_env(project_root, "NEXUS_CUSTOMER_MCP_DB_PASSWORD")
+            if not customer_db_password:
+                raise RuntimeError("NEXUS_CUSTOMER_MCP_DB_PASSWORD is not configured.")
+            customer_db_username = (
+                cls._read_project_env(project_root, "NEXUS_CUSTOMER_MCP_DB_USERNAME")
+                or "nexus_customer_reader"
+            )
+            env["NEXUS_MCP_MODE"] = "customer"
+            env["NEXUS_MCP_SCOPE_TOKEN"] = scope_token.strip()
+            env["NEXUS_MCP_SCOPE_SECRET"] = scope_secret.strip()
+            env["NEXUS_CUSTOMER_MCP_DB_USERNAME"] = customer_db_username
+            env["NEXUS_CUSTOMER_MCP_DB_PASSWORD"] = customer_db_password
+            return env
+
+        # Admin / default read-only MCP path.
+        env["NEXUS_MCP_MODE"] = "admin"
+        mcp_db_password = cls._read_project_env(project_root, "NEXUS_MCP_DB_PASSWORD")
+        if mcp_db_password:
+            env["NEXUS_MCP_DB_PASSWORD"] = mcp_db_password
+        if scope_token and scope_token.strip():
+            env["NEXUS_MCP_SCOPE_TOKEN"] = scope_token.strip()
+            scope_secret = cls._read_project_env(project_root, "NEXUS_MCP_SCOPE_SECRET")
+            if scope_secret:
+                env["NEXUS_MCP_SCOPE_SECRET"] = scope_secret.strip()
+        return env
+
+    async def connect_postgres(
+        self,
+        *,
+        scope_token: str | None = None,
+        customer_scoped: bool = False,
+    ):
         """Connect to the PostgreSQL MCP server."""
 
         project_root = Path(__file__).resolve().parents[2]
+        subprocess_env = self._build_mcp_subprocess_env(
+            project_root,
+            scope_token=scope_token,
+            customer_scoped=customer_scoped,
+        )
 
         server_params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "backend.mcp_servers.postgres_server"],
+            env=subprocess_env,
             cwd=str(project_root),
         )
 
@@ -561,10 +644,20 @@ class MCPClientManager:
             await callback_server.wait_closed()
 
 
-    async def connect_stripe_mock(self):
+    async def connect_stripe_mock(
+        self,
+        *,
+        scope_token: str | None = None,
+        customer_scoped: bool = False,
+    ):
         """Connect to the local NEXUS Mock Stripe MCP server."""
 
         project_root = Path(__file__).resolve().parents[2]
+        subprocess_env = self._build_mcp_subprocess_env(
+            project_root,
+            scope_token=scope_token,
+            customer_scoped=customer_scoped,
+        )
 
         server_params = StdioServerParameters(
             command=sys.executable,
@@ -572,6 +665,7 @@ class MCPClientManager:
                 "-m",
                 "backend.mcp_servers.stripe_mock_server"
             ],
+            env=subprocess_env,
             cwd=str(project_root),
         )
 

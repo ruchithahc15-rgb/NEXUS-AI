@@ -12,6 +12,18 @@ from backend.agents.agent_execution import get_mcp_tool_timeout_seconds
 from backend.observability import emit, metrics, new_trace_id
 
 
+FORBIDDEN_LLM_IDENTITY_ARGS: frozenset[str] = frozenset({
+    "customer_id",
+    "user_id",
+    "email",
+    "customer_email",
+    "account_id",
+    "role",
+    "scope_token",
+    "app_current_customer_id",
+})
+
+
 def filter_read_only_tools(tools: list[Any], approved_names: set[str] | frozenset[str]) -> list[Any]:
     """Return only tools explicitly approved by the requesting agent.
 
@@ -45,13 +57,21 @@ def _python_type(schema: dict):
     return type_mapping.get(schema_type, Any)
 
 
-def _build_args_schema(tool_name: str, input_schema: dict):
+def _build_args_schema(
+    tool_name: str,
+    input_schema: dict,
+    *,
+    forbidden_args: frozenset[str] | None = None,
+):
     properties = input_schema.get("properties", {})
     required = input_schema.get("required", [])
+    blocked = frozenset(name.casefold() for name in (forbidden_args or ()))
 
     fields = {}
 
     for field_name, field_schema in properties.items():
+        if field_name.casefold() in blocked:
+            continue
         python_type = _python_type(field_schema)
         description = field_schema.get("description", "")
 
@@ -71,8 +91,14 @@ def _build_args_schema(tool_name: str, input_schema: dict):
     return create_model(model_name, **fields)
 
 
-async def load_agent_tools(mcp_manager, server_names):
+async def load_agent_tools(
+    mcp_manager,
+    server_names,
+    *,
+    forbidden_args: frozenset[str] | set[str] | None = None,
+):
     agent_tools = []
+    blocked_args = frozenset(name.casefold() for name in (forbidden_args or ()))
 
     for server_name in server_names:
         session = mcp_manager.sessions.get(server_name)
@@ -90,14 +116,31 @@ async def load_agent_tools(mcp_manager, server_names):
             args_schema = _build_args_schema(
                 tool_name,
                 mcp_tool.input_schema,
+                forbidden_args=blocked_args,
             )
 
             async def execute_tool(
                 _session=session,
                 _tool_name=mcp_tool.name,
+                _server_name=server_name,
+                _blocked_args=blocked_args,
                 **arguments,
             ):
-
+                if _blocked_args:
+                    attempted = sorted(
+                        key for key, value in arguments.items()
+                        if key.casefold() in _blocked_args and value is not None
+                    )
+                    if attempted:
+                        emit(
+                            "mcp.identity_arg_blocked",
+                            server=_server_name,
+                            tool=_tool_name,
+                            blocked_fields=attempted,
+                        )
+                        raise ValueError(
+                            "Identity parameters cannot be supplied by the model."
+                        )
 
                 arguments = {
                     key: value

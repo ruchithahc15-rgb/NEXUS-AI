@@ -22,6 +22,10 @@ from backend.agents.devops_agent import (
     _is_empty_mcp_result,
 )
 from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.auth.models import AuthenticatedUser
+
+
+_TEST_ADMIN = AuthenticatedUser(user_id=1, email="admin@example.com", role="ADMIN", customer_id=None)
 
 
 class FakeSession:
@@ -185,7 +189,7 @@ def test_devops_agent_requests_repository_before_connecting(monkeypatch):
     monkeypatch.setattr("backend.agents.devops_agent.build_devops_graph", build)
     monkeypatch.setattr("backend.agents.devops_agent._read_project_setting", lambda name: None)
 
-    result = asyncio.run(run_devops_agent("Investigate the latest deployment"))
+    result = asyncio.run(run_devops_agent("Investigate the latest deployment", user_context=_TEST_ADMIN))
 
     assert "owner/repository" in result
     build.assert_not_awaited()
@@ -777,7 +781,7 @@ def test_build_graph_runs_github_then_jira_then_slack_before_llm_graph():
             patch("backend.agents.devops_agent.StateGraph", return_value=FakeGraph()),
             patch("backend.agents.devops_agent.create_tool_node", return_value=object()),
         ):
-            await build_devops_graph(("acme", "platform"))
+            await build_devops_graph(("acme", "platform"), user_context=_TEST_ADMIN)
 
     asyncio.run(run())
     assert order == ["github", "jira", "slack"]
@@ -810,7 +814,7 @@ def test_compiled_graph_delivers_all_integration_evidence_to_final_llm():
                 new=AsyncMock(return_value=response),
             ) as invoke,
         ):
-            graph, _ = await build_devops_graph(("acme", "platform"))
+            graph, _ = await build_devops_graph(("acme", "platform"), user_context=_TEST_ADMIN)
             result = await graph.ainvoke({"messages": [("user", "Investigate failures")]})
             return result, invoke
 
@@ -874,7 +878,7 @@ def test_compiled_graph_delivers_empty_error_and_partial_status_evidence(
                 new=AsyncMock(return_value=response),
             ) as invoke,
         ):
-            graph, _ = await build_devops_graph(("acme", "platform"))
+            graph, _ = await build_devops_graph(("acme", "platform"), user_context=_TEST_ADMIN)
             await graph.ainvoke({"messages": [("user", "Investigate failures")]})
             return invoke
 
@@ -965,7 +969,7 @@ def test_devops_loader_connects_all_servers_and_loads_tools():
                 new=AsyncMock(return_value=tools),
             ) as load_tools,
         ):
-            result_manager, result_tools = await load_devops_tools()
+            result_manager, result_tools = await load_devops_tools(_TEST_ADMIN)
         return result_manager, result_tools, load_tools
 
     result_manager, result_tools, load_tools = asyncio.run(run())

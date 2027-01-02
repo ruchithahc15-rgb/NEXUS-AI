@@ -16,6 +16,13 @@ from backend.llm.llm_fallback import ainvoke_with_fallback
 from backend.mcp_servers.client_manager import MCPClientManager
 from backend.agents.agent_execution import disconnect_manager_safely, run_agent_graph
 from backend.agents.mcp_tool_adapter import filter_read_only_tools, load_agent_tools
+from backend.auth.models import AuthenticatedUser
+
+
+def _require_admin_user_context(user_context: AuthenticatedUser | None) -> AuthenticatedUser:
+    if not isinstance(user_context, AuthenticatedUser) or user_context.role != "ADMIN":
+        raise PermissionError("Administrator user_context is required for DevOps.")
+    return user_context
 
 
 DEVOPS_READ_ONLY_TOOLS = frozenset({
@@ -790,7 +797,8 @@ async def investigate_github_actions(
     return "\n".join(evidence)
 
 
-async def load_devops_tools():
+async def load_devops_tools(user_context: AuthenticatedUser | None = None):
+    _require_admin_user_context(user_context)
     manager = MCPClientManager()
 
     try:
@@ -854,8 +862,13 @@ def should_continue(state: DevOpsState):
     return END
 
 
-async def build_devops_graph(repository: tuple[str, str] | None = None):
-    manager, tools = await load_devops_tools()
+async def build_devops_graph(
+    repository: tuple[str, str] | None = None,
+    *,
+    user_context: AuthenticatedUser | None = None,
+):
+    user = _require_admin_user_context(user_context)
+    manager, tools = await load_devops_tools(user)
     try:
         github_evidence = None
         jira_evidence = None
@@ -903,13 +916,18 @@ async def build_devops_graph(repository: tuple[str, str] | None = None):
         raise
 
 
-async def run_devops_agent(question: str):
+async def run_devops_agent(
+    question: str,
+    *,
+    user_context: AuthenticatedUser | None = None,
+):
+    user = _require_admin_user_context(user_context)
     repository = resolve_repository(question)
     if repository is None:
         return repository_request_message()
 
     result = await run_agent_graph(
-        build_devops_graph(repository),
+        build_devops_graph(repository, user_context=user),
         {
             "messages": [
                 ("user", question)

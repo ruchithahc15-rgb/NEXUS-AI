@@ -1,4 +1,5 @@
 
+import os
 import random
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -79,6 +80,19 @@ def generate_month_dates(month, count):
 # --------------------------------------------------
 # 2. GENERATE CUSTOMERS
 # --------------------------------------------------
+
+def assert_safe_to_reseed(conn) -> None:
+    """Refuse to TRUNCATE customers if linked user accounts exist in public.users."""
+    users_table = conn.execute(text("SELECT to_regclass('public.users')")).scalar()
+    if users_table is None:
+        return
+    user_count = int(conn.execute(text("SELECT COUNT(*) FROM public.users")).scalar() or 0)
+    if user_count > 0 and os.getenv("NEXUS_ALLOW_DESTRUCTIVE_RESEED", "").strip() != "1":
+        raise RuntimeError(
+            f"Refusing to truncate customers: public.users contains {user_count} provisioned account(s). "
+            "Set NEXUS_ALLOW_DESTRUCTIVE_RESEED=1 only after backing up users."
+        )
+
 
 def generate_data():
     print("Generating NEXUS AI enterprise data...")
@@ -298,6 +312,7 @@ def generate_data():
     print("Inserting records into PostgreSQL...")
 
     with engine.begin() as conn:
+        assert_safe_to_reseed(conn)
 
         # WARNING: Clears existing records in these tables.
         conn.execute(text("""

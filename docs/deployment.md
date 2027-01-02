@@ -88,3 +88,39 @@ manual deployment gate.
   prove third-party service health.
 - Check container logs and sanitized observability events using the deployment
   platform. Never enable secret or request-body logging.
+
+## Identity Migration & Verification Procedure (Manual Operator Runbook)
+
+> **Important:** Do not execute automatically without a verified backup. The
+> repository does not run database migrations in CI or on container startup.
+
+1. **Take a logical backup before applying any DDL:**
+   ```powershell
+   pg_dump -h localhost -U postgres -d nexus_ai -Fc -f nexus_ai_pre_identity.dump
+   ```
+2. **Review and apply Stage 1 migration (`database/migrations/001_user_customer_identity.sql`):**
+   ```powershell
+   psql -h localhost -U postgres -d nexus_ai -v ON_ERROR_STOP=1 -f database/migrations/001_user_customer_identity.sql
+   ```
+3. **Run the read-only verification suite (`database/migrations/verify_001.sql`):**
+   Do **not** pass `--single-transaction`; separate transactions prove transaction-local GUC reset.
+   ```powershell
+   psql -h localhost -U postgres -d nexus_ai -v ON_ERROR_STOP=1 -f database/migrations/verify_001.sql
+   ```
+   Confirm all `PASS [1]` through `PASS [8]` notices appear with zero errors.
+4. **Activate least-privilege customer MCP login & configure environment secrets:**
+   - Out-of-band in PostgreSQL:
+     ```sql
+     ALTER ROLE nexus_customer_reader WITH LOGIN PASSWORD '<strong-unique-password>';
+     ```
+   - Set `NEXUS_CUSTOMER_MCP_DB_PASSWORD`, `NEXUS_MCP_SCOPE_SECRET` (≥32 chars), and `NEXUS_SESSION_SECRET` (≥32 chars) in the deployment environment (never commit to Git).
+5. **Provision ADMIN and CUSTOMER accounts explicitly (no auto-linking):**
+   ```powershell
+   python -m scripts.provision_user --role ADMIN --email admin@example.com
+   python -m scripts.provision_user --role CUSTOMER --customer-id 1 --email customer1@example.com
+   ```
+6. **Rollback (if needed after reverting application code):**
+   ```powershell
+   psql -h localhost -U postgres -d nexus_ai -v ON_ERROR_STOP=1 -f database/migrations/001_user_customer_identity_rollback.sql
+   ```
+   *(If `public.users` is non-empty, export a backup first and pass `PGOPTIONS="-c nexus.allow_drop_users=true"`.)*

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 from dataclasses import asdict, dataclass
 from typing import Awaitable, Callable, Literal
@@ -18,6 +19,9 @@ from backend.observability import emit, evaluate_response_quality, fingerprint, 
 from backend.agents.business_intelligence_agent import run_business_intelligence_agent
 from backend.agents.customer_operations_agent import run_customer_operations_agent
 from backend.agents.devops_agent import run_devops_agent
+from backend.auth.models import AuthenticatedUser, require_customer_id
+
+_CUSTOMER_ALLOWED_AGENTS: frozenset[AgentName] = frozenset({"customer_operations"})
 
 
 Status = Literal[
@@ -164,16 +168,29 @@ def _safe_error_category(error: Exception) -> str:
     return "agent_execution_error"
 
 
+async def _invoke_runner(
+    runner: Callable[..., Awaitable[str]],
+    question: str,
+    user_context: AuthenticatedUser | None,
+) -> str:
+    params = inspect.signature(runner).parameters
+    if "user_context" in params:
+        return await runner(question, user_context=user_context)
+    return await runner(question)
+
+
 async def _execute_agent(
     agent: AgentName,
     question: str,
     matched_terms: tuple[str, ...],
     source_references: tuple[str, ...],
+    *,
+    user_context: AuthenticatedUser | None = None,
 ) -> AgentRunResult:
     trace_id = new_trace_id()
     emit("orchestrator.agent.started", trace_id=trace_id, agent=agent, question_id=fingerprint(question))
     try:
-        response = await _RUNNERS[agent](question)
+        response = await _invoke_runner(_RUNNERS[agent], question, user_context)
     except AgentExecutionTimeoutError as error:
         return AgentRunResult(
             status="timed_out",
@@ -237,6 +254,8 @@ def _combined_message(results: tuple[AgentRunResult, ...]) -> str:
 async def run_agent_orchestrator(
     question: str,
     memory: ConversationMemory | None = None,
+    *,
+    user_context: AuthenticatedUser | None = None,
 ) -> AgentRunResult:
     """Validate, intelligently route and execute one or more existing runners."""
     validation_error = validate_question(question)
@@ -248,8 +267,31 @@ async def run_agent_orchestrator(
             error_category="invalid_input",
         )
 
+    is_customer = user_context is not None and user_context.role == "CUSTOMER"
+    if user_context is not None and user_context.role not in ("ADMIN", "CUSTOMER"):
+        return AgentRunResult(
+            status="invalid",
+            agent=None,
+            message="Authenticated role is not authorized to invoke agents.",
+            error_category="permission_or_authentication",
+        )
+    if is_customer:
+        try:
+            require_customer_id(user_context)  # type: ignore[arg-type]
+        except PermissionError:
+            return AgentRunResult(
+                status="invalid",
+                agent=None,
+                message="A valid authenticated customer identity is required.",
+                error_category="permission_or_authentication",
+            )
+
     prior_agent = memory.last_agent if memory else None
-    analysis = analyze_intent(question, prior_agent=prior_agent)
+    analysis = analyze_intent(
+        question,
+        prior_agent=prior_agent,
+        role=user_context.role if user_context is not None else None,
+    )
     trace_id = new_trace_id()
     emit(
         "orchestrator.routing",
@@ -273,6 +315,26 @@ async def run_agent_orchestrator(
             error_category="ambiguous_or_unsupported_intent",
         )
 
+    # Hard role-based agent authorization BEFORE opening any MCP session.
+    if is_customer:
+        disallowed = tuple(agent for agent in analysis.agents if agent not in _CUSTOMER_ALLOWED_AGENTS)
+        if disallowed:
+            emit(
+                "orchestrator.authorization_denied",
+                trace_id=trace_id,
+                role="CUSTOMER",
+                requested_agents=analysis.agents,
+            )
+            return AgentRunResult(
+                status="invalid",
+                agent=None,
+                message=(
+                    "Your account is only authorized to use Customer Operations "
+                    "for your own orders, payments and support complaints."
+                ),
+                error_category="permission_or_authentication",
+            )
+
     sources = retrieve_sources(question, analysis.agents)
     source_references = tuple(f"{source.source_id} ({source.location})" for source in sources)
     matched_by_agent = dict(analysis.matched_terms)
@@ -280,13 +342,21 @@ async def run_agent_orchestrator(
     if len(analysis.agents) == 1:
         agent = analysis.agents[0]
         result = await _execute_agent(
-            agent, question, matched_by_agent.get(agent, ()), source_references
+            agent,
+            question,
+            matched_by_agent.get(agent, ()),
+            source_references,
+            user_context=user_context,
         )
     else:
         outcomes = await asyncio.gather(
             *(
                 _execute_agent(
-                    agent, question, matched_by_agent.get(agent, ()), source_references
+                    agent,
+                    question,
+                    matched_by_agent.get(agent, ()),
+                    source_references,
+                    user_context=user_context,
                 )
                 for agent in analysis.agents
             ),

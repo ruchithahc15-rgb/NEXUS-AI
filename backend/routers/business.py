@@ -1,12 +1,14 @@
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
+from backend.dashboard_auth import require_admin
 from backend.services import business_service
 
 
 router = APIRouter(
     prefix="/api/v1/business",
-    tags=["Business Intelligence"]
+    tags=["Business Intelligence"],
+    dependencies=[Depends(require_admin)],
 )
 
 

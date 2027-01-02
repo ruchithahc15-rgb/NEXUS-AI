@@ -15,6 +15,10 @@ from backend.agents.business_intelligence_agent import run_business_intelligence
 from backend.agents.customer_operations_agent import run_customer_operations_agent
 from backend.agents.devops_agent import run_devops_agent
 from backend.agents.mcp_tool_adapter import load_agent_tools
+from backend.auth.models import AuthenticatedUser
+
+
+_TEST_ADMIN = AuthenticatedUser(user_id=1, email="admin@example.com", role="ADMIN", customer_id=None)
 
 
 class HangingGraph:
@@ -59,7 +63,7 @@ def test_each_agent_timeout_cleans_up_manager(runner, builder_path, question):
             ),
         ):
             with pytest.raises(AgentExecutionTimeoutError, match="timed out"):
-                await runner(question)
+                await runner(question, user_context=_TEST_ADMIN)
 
     asyncio.run(run())
     manager.disconnect.assert_awaited_once()
@@ -81,7 +85,7 @@ def test_agent_cancellation_propagates_and_cleans_up():
             ),
         ):
             task = asyncio.create_task(
-                run_customer_operations_agent("Find payment complaints")
+                run_customer_operations_agent("Find payment complaints", user_context=_TEST_ADMIN)
             )
             await asyncio.sleep(0.01)
             task.cancel()

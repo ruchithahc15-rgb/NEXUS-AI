@@ -18,6 +18,15 @@ class RuntimeSettings(BaseSettings):
     NEXUS_JOB_CACHE_TTL_SECONDS: float = Field(default=3600.0, ge=1.0, le=86400.0)
     NEXUS_JOB_CACHE_MAX_ENTRIES: int = Field(default=1000, ge=1, le=100000)
     NEXUS_CACHE_TTL_SECONDS: float = Field(default=300.0, ge=0.0, le=86400.0)
+    NEXUS_SESSION_TTL_SECONDS: int = Field(default=3600, ge=60, le=86400)
+    NEXUS_COOKIE_SECURE: bool | None = None
+    NEXUS_ALLOWED_ORIGINS: str = ""
+    NEXUS_LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=100)
+    NEXUS_LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=300, ge=10, le=3600)
+    NEXUS_MCP_SCOPE_TTL_SECONDS: int = Field(default=300, ge=30, le=3600)
+    NEXUS_MCP_SCOPE_SECRET: str | None = None
+    NEXUS_CUSTOMER_MCP_DB_USERNAME: str = "nexus_customer_reader"
+    NEXUS_CUSTOMER_MCP_DB_PASSWORD: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[1] / ".env",

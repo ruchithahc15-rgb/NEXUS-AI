@@ -44,6 +44,11 @@ _TERMS: dict[AgentName, tuple[tuple[str, int], ...]] = {
         ("unresolved payment complaint", 3), ("payment complaint", 3),
         ("customer complaint", 3), ("support ticket", 2), ("payment support", 2),
         ("payment issue", 2), ("customer payment", 2), ("refund request", 2),
+        ("my payment", 3), ("my payments", 3), ("payment status", 2),
+        ("failed payment", 2), ("payment failed", 2), ("payment", 1),
+        ("my order", 3), ("my orders", 3), ("order status", 2),
+        ("my complaint", 3), ("my complaints", 3), ("my ticket", 3),
+        ("my tickets", 3), ("complaint", 2), ("refund", 2),
     ),
     "business_intelligence": (
         ("revenue", 2), ("sales", 2), ("order count", 2), ("orders", 1),
@@ -81,7 +86,12 @@ def _normalize(value: str) -> str:
     return re.sub(r"\s+", " ", value.strip().casefold())
 
 
-def analyze_intent(question: str, prior_agent: AgentName | None = None) -> IntentAnalysis:
+def analyze_intent(
+    question: str,
+    prior_agent: AgentName | None = None,
+    *,
+    role: str | None = None,
+) -> IntentAnalysis:
     """Score explicit domain terms and select one or more agents conservatively."""
     normalized = _normalize(question)
     details: dict[AgentName, list[str]] = {agent: [] for agent in _TERMS}
@@ -91,6 +101,19 @@ def analyze_intent(question: str, prior_agent: AgentName | None = None) -> Inten
             if term in normalized:
                 details[agent].append(term)
                 scores[agent] += weight
+
+    # For CUSTOMER callers, prevent substring overlap on "orders" from
+    # triggering global Business Intelligence when customer_operations matched
+    # personal order/payment terms ("my order", "my orders", "order status").
+    if (
+        role == "CUSTOMER"
+        and scores["customer_operations"] > 0
+        and details["business_intelligence"]
+        and set(details["business_intelligence"]).issubset({"orders", "order count"})
+        and any(t in details["customer_operations"] for t in ("my order", "my orders", "order status"))
+    ):
+        details["business_intelligence"] = []
+        scores["business_intelligence"] = 0
 
     active = [agent for agent in _TERMS if scores[agent] > 0]
     if not active and prior_agent is not None:

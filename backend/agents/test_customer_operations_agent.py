@@ -16,6 +16,10 @@ from backend.agents.customer_operations_agent import (
     run_customer_operations_agent,
     should_continue,
 )
+from backend.auth.models import AuthenticatedUser
+
+
+_TEST_ADMIN = AuthenticatedUser(user_id=1, email="admin@example.com", role="ADMIN", customer_id=None)
 
 
 class FakeTool:
@@ -102,7 +106,7 @@ def test_loader_connects_both_servers_discovers_tools_and_filters_write_tools():
                 new=AsyncMock(return_value=discovered),
             ) as load_tools,
         ):
-            result_manager, tools = await load_customer_operations_tools()
+            result_manager, tools = await load_customer_operations_tools(_TEST_ADMIN)
         return result_manager, tools, load_tools
 
     result_manager, tools, load_tools = asyncio.run(run())
@@ -129,7 +133,7 @@ def test_loader_disconnects_after_partial_connection_failure():
             return_value=manager,
         ):
             try:
-                await load_customer_operations_tools()
+                await load_customer_operations_tools(_TEST_ADMIN)
             except RuntimeError as error:
                 return error
         raise AssertionError("expected connection failure")
@@ -446,7 +450,7 @@ def test_compiled_graph_executes_tool_then_returns_final_llm_response():
                 new=AsyncMock(side_effect=[tool_call, final]),
             ) as invoke,
         ):
-            graph, _ = await build_customer_operations_graph()
+            graph, _ = await build_customer_operations_graph(user_context=_TEST_ADMIN)
             result = await graph.ainvoke({"messages": [("user", "Check complaints")]})
             return result, invoke
 
@@ -481,7 +485,8 @@ def test_payment_complaint_evidence_is_passed_to_final_llm_synthesis():
             ) as invoke,
         ):
             graph, _ = await build_customer_operations_graph(
-                "Find unresolved payment complaints"
+                "Find unresolved payment complaints",
+                user_context=_TEST_ADMIN,
             )
             await graph.ainvoke({"messages": [("user", "Find complaints")]})
             return invoke
@@ -518,7 +523,7 @@ def test_tool_errors_are_returned_to_the_graph_as_tool_messages():
                 new=AsyncMock(side_effect=[tool_call, final]),
             ),
         ):
-            graph, _ = await build_customer_operations_graph()
+            graph, _ = await build_customer_operations_graph(user_context=_TEST_ADMIN)
             return await graph.ainvoke({"messages": [("user", "Check payment data")]})
 
     result = asyncio.run(run())
@@ -539,7 +544,7 @@ def test_run_agent_disconnects_after_success():
             "backend.agents.customer_operations_agent.build_customer_operations_graph",
             new=AsyncMock(return_value=(graph, manager)),
         ):
-            result = await run_customer_operations_agent("Find complaints")
+            result = await run_customer_operations_agent("Find complaints", user_context=_TEST_ADMIN)
         return result
 
     assert asyncio.run(run()) == "done"
@@ -556,7 +561,7 @@ def test_run_agent_disconnects_after_graph_failure():
             new=AsyncMock(return_value=(graph, manager)),
         ):
             try:
-                await run_customer_operations_agent("Find complaints")
+                await run_customer_operations_agent("Find complaints", user_context=_TEST_ADMIN)
             except RuntimeError as error:
                 return error
         raise AssertionError("expected graph failure")

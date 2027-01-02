@@ -9,6 +9,13 @@ from backend.llm.llm_fallback import ainvoke_with_fallback
 from backend.mcp_servers.client_manager import MCPClientManager
 from backend.agents.agent_execution import disconnect_manager_safely, run_agent_graph
 from backend.agents.mcp_tool_adapter import filter_read_only_tools, load_agent_tools
+from backend.auth.models import AuthenticatedUser
+
+
+def _require_admin_user_context(user_context: AuthenticatedUser | None) -> AuthenticatedUser:
+    if not isinstance(user_context, AuthenticatedUser) or user_context.role != "ADMIN":
+        raise PermissionError("Administrator user_context is required for Business Intelligence.")
+    return user_context
 
 
 BI_READ_ONLY_TOOLS = frozenset({
@@ -57,7 +64,10 @@ If data is unavailable, clearly mention it.
 class BusinessIntelligenceState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
-async def load_business_intelligence_tools():
+async def load_business_intelligence_tools(
+    user_context: AuthenticatedUser | None = None,
+):
+    _require_admin_user_context(user_context)
     manager = MCPClientManager()
 
     try:
@@ -103,8 +113,11 @@ def should_continue(state: BusinessIntelligenceState):
 
     return END
 
-async def build_business_intelligence_graph():
-    manager, tools = await load_business_intelligence_tools()
+async def build_business_intelligence_graph(
+    user_context: AuthenticatedUser | None = None,
+):
+    user = _require_admin_user_context(user_context)
+    manager, tools = await load_business_intelligence_tools(user)
     try:
         graph = StateGraph(BusinessIntelligenceState)
 
@@ -132,9 +145,14 @@ async def build_business_intelligence_graph():
         await disconnect_manager_safely(manager)
         raise
 
-async def run_business_intelligence_agent(question: str):
+async def run_business_intelligence_agent(
+    question: str,
+    *,
+    user_context: AuthenticatedUser | None = None,
+):
+    user = _require_admin_user_context(user_context)
     result = await run_agent_graph(
-        build_business_intelligence_graph(),
+        build_business_intelligence_graph(user),
         {
             "messages": [
                 ("user", question)

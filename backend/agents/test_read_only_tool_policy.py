@@ -8,6 +8,10 @@ from backend.agents.business_intelligence_agent import load_business_intelligenc
 from backend.agents.customer_operations_agent import load_customer_operations_tools
 from backend.agents.devops_agent import load_devops_tools
 from backend.agents.mcp_tool_adapter import filter_read_only_tools
+from backend.auth.models import AuthenticatedUser
+
+
+_TEST_ADMIN = AuthenticatedUser(user_id=1, email="admin@example.com", role="ADMIN", customer_id=None)
 
 
 class NamedTool:
@@ -62,7 +66,7 @@ def test_each_agent_loader_enforces_explicit_read_only_allowlist(
             patch(f"{module}.MCPClientManager", return_value=manager),
             patch(f"{module}.load_agent_tools", new=AsyncMock(return_value=discovered)),
         ):
-            return await loader()
+            return await loader(user_context=_TEST_ADMIN)
 
     result_manager, tools = asyncio.run(run())
     assert result_manager is manager
